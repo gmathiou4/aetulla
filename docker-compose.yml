@@ -49,24 +49,30 @@ services:
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    volumes:
+      - ${AETULLA_LOCK_DIR:-${HOME}/.aetulla/locks}:/locks:ro   # model lock (voice / code job): no ping while it is held, or the ping would evict the job's model
     entrypoint:
       - /bin/sh
       - -c
       - |
         while true; do
-          curl -sS -X POST ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}/api/generate \
-            -H "Content-Type: application/json" \
-            -d '{"model":"${LLM_MODEL:-qwen2.5:14b-instruct}","prompt":"ok","keep_alive":"24h","stream":false}' \
-            > /dev/null \
-            && echo "$$(date -Iseconds)] warmed ${LLM_MODEL:-qwen2.5:14b-instruct}" \
-            || echo "$$(date -Iseconds)] WARN: keepalive failed";
+          if [ -e /locks/model.lock ] && [ -z "$$(find /locks/model.lock -mmin +3 2>/dev/null)" ]; then
+            echo "$$(date -Iseconds)] model lock held: ping skipped";
+          else
+            curl -sS -X POST ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}/api/generate \
+              -H "Content-Type: application/json" \
+              -d '{"model":"${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen2.5:14b-instruct}}","prompt":"ok","keep_alive":"24h","stream":false}' \
+              > /dev/null \
+              && echo "$$(date -Iseconds)] warmed ${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen2.5:14b-instruct}}" \
+              || echo "$$(date -Iseconds)] WARN: keepalive failed";
+          fi;
           sleep 1200;
         done
 
   # ─────────────────────────────────────────────────────────────
   # LiteLLM gateway (Layer 2): role aliases fast / review / code / memory over the HOST Ollama.
   # Used by Mem0 (alias `memory`, thinking off) and ask-local. Hermes stays direct to Ollama (no gateway SPOF).
-  # OPTIONAL: not part of the core set, `aetulla up` never starts it. Needs LITELLM_MASTER_KEY in .env first.
+  # CORE as soon as LITELLM_MASTER_KEY is set in .env (that is the opt-in; without it the service is optional and `aetulla up` leaves it alone).
   # Start by name only:  docker compose up -d --no-deps litellm
   # ─────────────────────────────────────────────────────────────
   litellm:
@@ -81,8 +87,11 @@ services:
     environment:
       - LITELLM_MASTER_KEY                          # passthrough from .env; NOT `:?` (that would make every compose command fail until it is set). Unset => LiteLLM refuses to start.
       - LITELLM_TELEMETRY=False
+      - AETULLA_LOCK_FILE=/locks/model.lock
+      - AETULLA_DEFER_MAX_S=${AETULLA_DEFER_MAX_S:-120}
     volumes:
       - ./litellm:/app/config:ro                    # DIRECTORY mount: single-file bind mounts are silently wiped on WSL2
+      - ${AETULLA_LOCK_DIR:-${HOME}/.aetulla/locks}:/locks:ro   # model lock: custom_callbacks.py defers GPU aliases while a voice/code job holds it
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=3).status == 200 else 1)"]
       interval: 10s
@@ -200,7 +209,12 @@ services:
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-ollama-dummy}   # insurance for the OpenAI SDK client init; unused for actual auth, Ollama needs no key
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      - LLM_MODEL=${LLM_MODEL:-qwen2.5:14b-instruct}
+      # LLM_MODEL is the CHAT model id (Open WebUI seed, keepalive fallback): Mem0 gets its own MEM0_LLM_MODEL (an alias like `memory` when LLM_PROVIDER=openai goes through the gateway)
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - LLM_BASE_URL=${LLM_BASE_URL:-http://litellm:4000/v1}
+      - LLM_API_KEY=${LITELLM_MASTER_KEY:-}                # same secret as the gateway's master key: never copied into the Mem0 DB (config stores `env:LLM_API_KEY`)
+      - LLM_MODEL=${MEM0_LLM_MODEL:-${LLM_MODEL:-qwen2.5:14b-instruct}}
+      - MEM0_EXTRACTION_RULES=${MEM0_EXTRACTION_RULES:-}   # empty = built-in negation rule; `none` = default Mem0 prompt only
       - EMBED_MODEL=${EMBED_MODEL:-nomic-embed-text}
       - EMBED_DIMS=${EMBED_DIMS:-768}
       - QDRANT_HOST=mem0_store

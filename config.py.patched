@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import Config as ConfigModel
-from app.utils.memory import reset_memory_client
+from app.utils.memory import reset_memory_client, llm_section
 
 router = APIRouter(prefix="/api/v1/config", tags=["config"])
 
@@ -16,6 +16,7 @@ class LLMConfig(BaseModel):
     max_tokens: int = Field(..., description="Maximum tokens to generate")
     api_key: Optional[str] = Field(None, description="API key or 'env:API_KEY' to use environment variable")
     ollama_base_url: Optional[str] = Field(None, description="Base URL for Ollama server (e.g., http://host.docker.internal:11434)")
+    openai_base_url: Optional[str] = Field(None, description="Base URL of an OpenAI-compatible endpoint (the LiteLLM gateway). Without this field a PUT would drop it and the client would fall back to api.openai.com")
 
 class LLMProvider(BaseModel):
     provider: str = Field(..., description="LLM provider name")
@@ -53,15 +54,7 @@ def get_default_configuration():
             "custom_instructions": None
         },
         "mem0": {
-            "llm": {
-                "provider": "ollama",
-                "config": {
-                    "model": os.environ.get("LLM_MODEL", "qwen2.5:14b-instruct"),
-                    "temperature": 0.1,
-                    "max_tokens": 2000,
-                    "ollama_base_url": os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
-                }
-            },
+            "llm": llm_section(),                      # same function as memory.py: the two defaults can no longer drift apart
             "embedder": {
                 "provider": "ollama",
                 "config": {

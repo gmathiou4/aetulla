@@ -22,10 +22,17 @@ from app.utils.prompts import MEMORY_CATEGORIZATION_PROMPT
 load_dotenv()
 
 _ollama_base_url = os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
-openai_client = OpenAI(
-    base_url=f"{_ollama_base_url.rstrip('/')}/v1",
-    api_key=os.environ.get("OPENAI_API_KEY", "ollama-dummy"),
-)
+if os.environ.get("LLM_PROVIDER") == "openai":
+    # Same route as Mem0's extraction LLM (memory.py.patched llm_section): LLM_MODEL is then a GATEWAY ALIAS ("memory"), which Ollama does not know (404 on every write).
+    _base = os.environ.get("LLM_BASE_URL") or "http://litellm:4000/v1"
+    if "openai.com" in _base or not _base.startswith("http://"):
+        raise ValueError(f"refusing LLM_BASE_URL={_base!r}: the gateway key must never leave the local network")
+    openai_client = OpenAI(base_url=_base, api_key=os.environ.get("LLM_API_KEY") or "unset")
+else:
+    openai_client = OpenAI(
+        base_url=f"{_ollama_base_url.rstrip('/')}/v1",
+        api_key=os.environ.get("OPENAI_API_KEY", "ollama-dummy"),
+    )
 _categorization_model = os.environ.get("LLM_MODEL", "qwen2.5:14b-instruct")
 
 _JSON_INSTRUCTION = (

@@ -33,7 +33,15 @@ CORE_SERVICES=(mem0_store ollama-keepalive playwright web-extractor mem0 open-we
 VERSIONED_SERVICES=(open-webui n8n mem0_store ollama-keepalive)   # image comes from a registry
 # OPTIONAL services: managed (status, health, `update --channel latest`) ONLY while their container exists and runs; never started or required by `up`, `ensure_stack_up`,
 # rollback or versions_match_running. litellm moves into CORE_SERVICES + VERSIONED_SERVICES at the Mem0 switch (docs/model-study-2026-11/proposal/update-litellm.md).
-OPTIONAL_SERVICES=(litellm)
+OPTIONAL_SERVICES=()
+# litellm is CORE exactly when the user has opted in by setting LITELLM_MASTER_KEY in .env (this machine: always). The public kit's aliases name models only the owner has, so without
+# the opt-in the gateway must neither be started by `aetulla up` nor required by health/rollback; with it, it is part of the stack like any other service. Listed BEFORE mem0.
+if [[ -n "$(env_get "$AET_ROOT/.env" LITELLM_MASTER_KEY)" ]]; then
+    CORE_SERVICES=(mem0_store ollama-keepalive litellm playwright web-extractor mem0 open-webui n8n)
+    VERSIONED_SERVICES+=(litellm)
+else
+    OPTIONAL_SERVICES=(litellm)
+fi
 LOCAL_BUILDS=(mem0 web-extractor playwright)                      # image built here from this repo
 
 if [[ -t 1 ]]; then C_R=$'\033[0;31m'; C_G=$'\033[0;32m'; C_Y=$'\033[1;33m'; C_0=$'\033[0m'; else C_R=; C_G=; C_Y=; C_0=; fi
@@ -44,7 +52,10 @@ info() { echo "  $*"; }
 die()  { bad "$*"; exit 1; }
 
 # --- helpers (never eval, never print env values) ----------------------------
+# The model-lock directory is bind-mounted into litellm and ollama-keepalive: it must exist BEFORE compose runs, or Docker creates it root-owned.
+ensure_lock_dir() { mkdir -p "${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}" 2>/dev/null; }
 dc() {
+    ensure_lock_dir
     local f args=(-f "$AET_COMPOSE")
     for f in "${AET_OVERRIDES[@]}"; do args+=(-f "$f"); done
     # channel latest: the working lockfile is an extra env file (later wins, so it overrides the
@@ -469,6 +480,7 @@ health_all() { # sets FAILED
     wait_for playwright       60  hc_playwright
     wait_for web-extractor    60  hc_extractor
     wait_for ollama-keepalive 20  is_running ollama-keepalive
+    [[ " ${CORE_SERVICES[*]} " == *" litellm "* ]] && wait_for litellm 60 hc_litellm
     wait_for open-webui      240  hc_openwebui
     wait_for n8n             120  http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" N8N_PORT 5678)/healthz"
     wait_for mem0-filter      30  hc_filter
