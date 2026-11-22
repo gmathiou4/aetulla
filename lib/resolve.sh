@@ -30,13 +30,15 @@ disp() { case "$1" in sha256:*) echo "sha256:${1:7:12}";; *) echo "$1";; esac; }
 # `latest` asks the official sources and refuses anything that is not plain MAJOR.MINOR.PATCH.
 resolve_targets() {
     local L=$AET_LOCK_COMMITTED
-    N_OWUI=; N_N8N=; N_QDRANT=; N_CURL=; N_PW=; N_MEM0=; N_PY=; N_STT=; N_OLLAMA=
+    N_OWUI=; N_N8N=; N_QDRANT=; N_CURL=; N_PW=; N_MEM0=; N_PY=; N_STT=; N_OLLAMA=; N_LITELLM=
+    T_LITELLM=; T_LITELLM_D=
     if [[ $AET_CHANNEL == locked ]]; then
         T_OWUI=$(lock_val "$L" OPENWEBUI_VERSION); T_N8N=$(lock_val "$L" N8N_VERSION)
         T_QDRANT=$(lock_val "$L" QDRANT_VERSION);  T_CURL=$(lock_val "$L" CURL_VERSION)
         T_PW=$(lock_val "$L" PLAYWRIGHT_VERSION);  T_MEM0=$(lock_val "$L" MEM0_BASE_DIGEST)
         T_PY=$(lock_val "$L" PY_BASE_DIGEST);      T_STT=$(lock_val "$L" STT_BASE_DIGEST)
         T_OLLAMA=
+        T_LITELLM=$(lock_val "$L" LITELLM_VERSION); T_LITELLM_D=$(lock_val "$L" LITELLM_DIGEST)
         return
     fi
     # Open WebUI: the release GitHub marks Latest. Whether the image tag exists is decided by `docker pull` at apply time.
@@ -61,6 +63,11 @@ resolve_targets() {
     T_PY=$(res hub-digest library/python 3.12-slim)     || { T_PY=;   N_PY="cannot resolve digest"; }
     T_STT=$(res hub-digest nvidia/cuda 12.8.0-base-ubuntu24.04) || { T_STT=; N_STT="cannot resolve digest"; }
     T_OLLAMA=$(res github-latest ollama/ollama) || { T_OLLAMA=; N_OLLAMA="cannot resolve release"; }
+    # LiteLLM gateway: OPTIONAL, resolved only while its container exists and runs (tag = the release GitHub marks Latest, digest = what that tag points at now)
+    if optional_running litellm; then
+        T_LITELLM=$(res github-latest BerriAI/litellm) || { T_LITELLM=; N_LITELLM="cannot resolve release"; }
+        [[ -z $T_LITELLM ]] || T_LITELLM_D=$(res ghcr-digest berriai/litellm "v$T_LITELLM") || { T_LITELLM=; T_LITELLM_D=; N_LITELLM="cannot resolve digest (no such tag?)"; }
+    fi
 }
 
 # --- report -----------------------------------------------------------------
@@ -99,6 +106,16 @@ build_rows() {
     row web-extractor "$cur" "$T_PW" "${N_PW:-rebuild with the Playwright client above}"
     cur=$(cur_or "$(tag_of "$(ctr_image n8n)")" "$(lock_val_eff N8N_VERSION)")
     row n8n "$cur" "$T_N8N" "$N_N8N"
+    if optional_running litellm; then   # OPTIONAL component: a row only while it runs; otherwise one informational row
+        local ll_img; ll_img=$(ctr_image litellm)
+        cur=$(cur_or "$(tag_of "$ll_img")" "$(lock_val_eff LITELLM_VERSION)")
+        local ll_d; ll_d=$(img_digest "$ll_img"); [[ -n $ll_d ]] || ll_d=$(lock_val_eff LITELLM_DIGEST)
+        if [[ -n $T_LITELLM && "$cur" == "$T_LITELLM" && -n $T_LITELLM_D && "$T_LITELLM_D" != "$ll_d" ]]; then
+            row litellm "$cur" "$T_LITELLM" "same tag, new digest $(disp "$T_LITELLM_D")" force
+        else row litellm "$cur" "$T_LITELLM" "${N_LITELLM:-optional gateway image (tag + digest pin)}"; fi
+    else
+        printf '%s|%s|%s|%s|%s\n' litellm - - skipped "not installed or not running (optional)" >> "$PLAN_FILE"
+    fi
     cur=$(cur_or "$(tag_of "$(ctr_image ollama-keepalive)")" "$(lock_val_eff CURL_VERSION)")
     row ollama-keepalive "$cur" "$T_CURL" "${N_CURL:-curl sidecar image}"
     row mem0-base "$(lock_val_eff MEM0_BASE_DIGEST)" "$T_MEM0" "${N_MEM0:-rebuild + patch-source check after pull}"
@@ -133,6 +150,7 @@ only_selects() { # does --only select the component behind this plan row?
         python-base) want playwright || want build ;;
         cuda-base) want build ;;
         n8n) want n8n ;;
+        litellm) want litellm ;;
         ollama-keepalive) want keepalive ;;
         mem0-base) want mem0 ;;
         qdrant) want qdrant ;;

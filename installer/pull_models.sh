@@ -4,7 +4,7 @@
 set -euo pipefail
 
 REQUIRED_MODELS=("qwen2.5:14b-instruct" "nomic-embed-text")
-OPTIONAL_MODELS=("qwen2.5-coder:14b" "deepseek-r1:14b")
+OPTIONAL_MODELS=("qwen3:8b")   # voice brain (5.2 GB, reliable tool calls EN+EL); qwen2.5-coder has no native tool calls
 
 model_present() {
     # `ollama list` shows untagged pulls with an implicit ":latest" suffix

@@ -31,6 +31,9 @@ AET_MIN_FREE_KB=$((6 * 1024 * 1024))     # images (~4 GB) + a copy of the DBs
 # Everything `up` and `update` touch. voice-profile services (stt, tts) are not here on purpose.
 CORE_SERVICES=(mem0_store ollama-keepalive playwright web-extractor mem0 open-webui n8n)
 VERSIONED_SERVICES=(open-webui n8n mem0_store ollama-keepalive)   # image comes from a registry
+# OPTIONAL services: managed (status, health, `update --channel latest`) ONLY while their container exists and runs; never started or required by `up`, `ensure_stack_up`,
+# rollback or versions_match_running. litellm moves into CORE_SERVICES + VERSIONED_SERVICES at the Mem0 switch (docs/model-study-2026-11/proposal/update-litellm.md).
+OPTIONAL_SERVICES=(litellm)
 LOCAL_BUILDS=(mem0 web-extractor playwright)                      # image built here from this repo
 
 if [[ -t 1 ]]; then C_R=$'\033[0;31m'; C_G=$'\033[0;32m'; C_Y=$'\033[1;33m'; C_0=$'\033[0m'; else C_R=; C_G=; C_Y=; C_0=; fi
@@ -64,7 +67,9 @@ compose_image() { # compose_image SERVICE -> image reference the tree wants
     cfg_json | S="$1" python3 -I -c 'import json,os,sys;print(json.load(sys.stdin)["services"][os.environ["S"]].get("image",""))'
 }
 ctr_image() { docker inspect -f '{{.Config.Image}}' "$1" 2>/dev/null; }
-tag_of() { echo "${1##*:}" | sed -e 's/^v//' -e 's/-noble$//'; }
+tag_of() { local i=${1%%@*}; echo "${i##*:}" | sed -e 's/^v//' -e 's/-noble$//'; }   # tag@sha256:... -> the tag
+img_digest() { case $1 in *@sha256:*) echo "sha256:${1##*@sha256:}" ;; esac; }          # the pinned digest of an image reference, if any
+optional_running() { docker inspect "$1" >/dev/null 2>&1 && is_running "$1"; }          # an OPTIONAL service that exists AND runs
 # Name of the locally built image of a service (explicit `image:`, else compose's <project>-<service>).
 local_image_name() { local i; i=$(compose_image "$1"); echo "${i:-${AET_PROJECT}-$1}"; }
 # PLAYWRIGHT_VERSION baked into a container's image (Dockerfile ENV); empty if unknown.
@@ -449,6 +454,14 @@ assert st == 200, st
 PY
 }
 
+hc_litellm() { http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" LITELLM_PORT 4000)/health/liveliness"; }
+health_optional() { # informational only: an optional service must never fail the CORE health result
+    local s; for s in "${OPTIONAL_SERVICES[@]}"; do
+        optional_running "$s" || continue
+        if "hc_$s"; then ok "$s (optional) healthy"; else warn "$s (optional) is running but NOT healthy"; fi
+    done
+}
+
 health_all() { # sets FAILED
     FAILED=()
     wait_for mem0_store       60  http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)/readyz"
@@ -460,6 +473,7 @@ health_all() { # sets FAILED
     wait_for n8n             120  http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" N8N_PORT 5678)/healthz"
     wait_for mem0-filter      30  hc_filter
     wait_for memory-recall    90  hc_recall
+    health_optional
     [[ ${#FAILED[@]} -eq 0 ]]
 }
 
@@ -626,6 +640,10 @@ cmd_status() {
         shown=$(tag_of "${have:-none}")
         case "$c" in playwright|web-extractor) shown="playwright $(ctr_pw_version "$c")"; [[ "$shown" != "playwright " ]] || shown="$(tag_of "${have:-none}") (legacy image)";; esac   # local builds: baked version
         printf '  %-18s %-8s %s\n' "$c" "$run" "$shown$([[ -n "$want" && "$have" != "$want" && "$c" != playwright ]] && echo "  (pinned $(tag_of "$want"))")"
+    done
+    for c in "${OPTIONAL_SERVICES[@]}"; do   # optional: shown only when installed, never part of the health verdict
+        docker inspect "$c" >/dev/null 2>&1 || continue
+        printf '  %-18s %-8s %s\n' "$c" "$(is_running "$c" && echo running || echo stopped)" "$(tag_of "$(ctr_image "$c")") (optional)"
     done
     for c in "${CORE_SERVICES[@]}"; do
         is_running "$c" || { warn "stack is not fully running — health checks skipped"; ollama_advice; echo "  last backup: $(latest_backup)"; return 0; }

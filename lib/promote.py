@@ -16,6 +16,7 @@ import sys
 PROMOTE_KEYS = [
     "OPENWEBUI_VERSION", "N8N_VERSION", "QDRANT_VERSION", "CURL_VERSION",
     "PLAYWRIGHT_VERSION", "PY_BASE_DIGEST", "MEM0_BASE_DIGEST", "STT_BASE_DIGEST",
+    "LITELLM_VERSION", "LITELLM_DIGEST",
 ]
 VALUE = re.compile(r"^(?:\d+\.\d+\.\d+|sha256:[0-9a-f]{64})$")  # refuse anything that is not plain X.Y.Z / a digest
 

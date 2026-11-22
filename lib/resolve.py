@@ -12,6 +12,7 @@ The floating `latest` tag is only ever used to find a digest, and the digest is 
 Tests set AET_RESOLVE_FIXTURES=<dir>: every URL is then read from <dir>/<sanitised url> instead
 of the network (tests/resolve_test.sh).
 """
+import hashlib
 import json
 import os
 import re
@@ -54,8 +55,8 @@ def vkey(v):
     return tuple(int(x) for x in v.split("."))
 
 
-def fetch(url, accept=None, headers=False):
-    """Return body text (and response headers when headers=True)."""
+def fetch(url, accept=None, headers=False, auth=None):
+    """Return body text (and response headers when headers=True). `auth` = a bearer token for registry pulls (never GitHub's: see below)."""
     if FIX:
         p = os.path.join(FIX, re.sub(r"[^A-Za-z0-9._-]", "_", url))
         try:
@@ -64,6 +65,8 @@ def fetch(url, accept=None, headers=False):
             fail(f"fixture missing: {p}")
         return (body, {}) if headers else body
     hdrs = {"User-Agent": UA, **({"Accept": accept} if accept else {})}
+    if auth:
+        hdrs["Authorization"] = f"Bearer {auth}"
     if url.startswith("https://api.github.com/"):          # the token goes to GitHub's API and nowhere else
         tok = github_token()[0]
         if tok:
@@ -156,6 +159,19 @@ def cmd_hub_digest(repo, tag):
     dig = d.get("digest")
     if not dig or not dig.startswith("sha256:"):
         fail(f"{repo}:{tag}: no digest in registry answer")
+    print(dig)
+
+
+def cmd_ghcr_digest(repo, tag):
+    """Manifest(-list) digest of a ghcr.io tag: what `image@sha256:...` pins. Anonymous pull token; the registry's
+    Docker-Content-Digest header when present, else the sha256 of the manifest bytes (that IS the digest by definition)."""
+    tok = json.loads(fetch(f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repo}:pull"))["token"]
+    accept = ", ".join(["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
+                        "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"])
+    body, h = fetch(f"https://ghcr.io/v2/{repo}/manifests/{tag}", accept=accept, headers=True, auth=tok)
+    dig = {k.lower(): v for k, v in h.items()}.get("docker-content-digest") or "sha256:" + hashlib.sha256(body.encode()).hexdigest()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", dig):
+        fail(f"{repo}:{tag}: no usable digest in registry answer")
     print(dig)
 
 
@@ -257,6 +273,7 @@ COMMANDS = {
     "hub-latest": (cmd_hub_latest, (1, 2)),
     "hub-tags": (cmd_hub_tags, (1, 2)),
     "hub-digest": (cmd_hub_digest, 2),
+    "ghcr-digest": (cmd_ghcr_digest, 2),
     "qdrant-path": (cmd_qdrant_path, 2),
     "owui-playwright": (cmd_owui_playwright, 1),
     "ollama-model": (cmd_ollama_model, 1),

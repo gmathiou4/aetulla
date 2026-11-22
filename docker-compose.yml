@@ -64,6 +64,33 @@ services:
         done
 
   # ─────────────────────────────────────────────────────────────
+  # LiteLLM gateway (Layer 2): role aliases fast / review / code / memory over the HOST Ollama.
+  # Used by Mem0 (alias `memory`, thinking off) and ask-local. Hermes stays direct to Ollama (no gateway SPOF).
+  # OPTIONAL: not part of the core set, `aetulla up` never starts it. Needs LITELLM_MASTER_KEY in .env first.
+  # Start by name only:  docker compose up -d --no-deps litellm
+  # ─────────────────────────────────────────────────────────────
+  litellm:
+    image: ghcr.io/berriai/litellm:v${LITELLM_VERSION:-1.110.2}@${LITELLM_DIGEST:-sha256:ef798594ca3db8d81bad2e1439f536f49b71fe095ee9f20416f5e149b4e22035}
+    container_name: litellm
+    restart: unless-stopped
+    command: ["--config", "/app/config/config.yaml", "--port", "4000"]
+    ports:
+      - "127.0.0.1:${LITELLM_PORT:-4000}:4000"      # loopback only
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - LITELLM_MASTER_KEY                          # passthrough from .env; NOT `:?` (that would make every compose command fail until it is set). Unset => LiteLLM refuses to start.
+      - LITELLM_TELEMETRY=False
+    volumes:
+      - ./litellm:/app/config:ro                    # DIRECTORY mount: single-file bind mounts are silently wiped on WSL2
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  # ─────────────────────────────────────────────────────────────
   # SearXNG is DISABLED — broken WSL2 bind-mount at the runc level
   # (see README troubleshooting). Do not re-attempt the mount without
   # first reading that section. DDGS is the active web-search engine

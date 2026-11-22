@@ -14,7 +14,7 @@
 AET_YES=0          # --yes: skip the general confirmation (NOT the per-model >10 GB ones)
 AET_YES_BIG=0      # --yes-big: also pre-approve >10 GB model pulls
 AET_QDRANT_TO=""   # --qdrant-to X.Y.Z: stop the Qdrant chain at that published version (e.g. 1.12.6 = first step only)
-AET_ONLY=""        # --only a,b : keepalive,build,playwright,n8n,open-webui,mem0,ollama,models,qdrant
+AET_ONLY=""        # --only a,b : keepalive,build,playwright,n8n,open-webui,mem0,ollama,models,qdrant,litellm
 AET_WORK_LOCK=""
 AET_RESULTS=""
 AET_APPLY_FAILED=0
@@ -66,7 +66,7 @@ apply_init() {
     AET_WORK_LOCK="$AET_STATE/resolved.lock.work"
     cp "$(eff_lock)" "$AET_WORK_LOCK"
     # keys the committed set knows but an older resolved.lock may lack
-    local k v; for k in OPENWEBUI_VERSION N8N_VERSION QDRANT_VERSION CURL_VERSION PLAYWRIGHT_VERSION PY_BASE_DIGEST MEM0_BASE_DIGEST STT_BASE_DIGEST; do
+    local k v; for k in OPENWEBUI_VERSION N8N_VERSION QDRANT_VERSION CURL_VERSION PLAYWRIGHT_VERSION PY_BASE_DIGEST MEM0_BASE_DIGEST STT_BASE_DIGEST LITELLM_VERSION LITELLM_DIGEST; do
         [[ -n "$(lock_get $k)" ]] || lock_set "$k" "$(lock_val "$AET_LOCK_COMMITTED" "$k")"
     done
     AET_LOCKFILE="$AET_WORK_LOCK"            # dc() now passes it to compose as an extra --env-file
@@ -152,6 +152,7 @@ apply_health() { # apply_health COMPONENT -> 0 healthy; failures are listed in F
                      wait_for filter-recall 120 hc_filter_recall ;;
         mem0)        wait_for mem0 120 http200 "http://127.0.0.1:$(env_get "$env" MEM0_PORT 8765)/docs"
                      wait_for memory-recall 90 hc_recall ;;
+        litellm)     wait_for litellm 120 hc_litellm ;;
     esac
     [[ ${#FAILED[@]} -eq 0 ]]
 }
@@ -411,6 +412,15 @@ apply_derived() {
     done < <(grep '^DERIVED|' "$AET_MODELS_TODO")
 }
 
+# OPTIONAL component: untouched unless its container exists AND runs (never started or created here); rollback is the generic per-component one.
+apply_litellm_if_installed() { # apply_litellm_if_installed CUR_VERSION CUR_DIGEST
+    optional_running litellm || return 0
+    want litellm || return 0
+    [[ -n $T_LITELLM && -n $T_LITELLM_D ]] || return 0
+    [[ $T_LITELLM != "$1" || $T_LITELLM_D != "$2" ]] || return 0
+    apply_component litellm litellm pull "LITELLM_VERSION=$T_LITELLM LITELLM_DIGEST=$T_LITELLM_D" "$1" "$T_LITELLM"
+}
+
 # --- main ---------------------------------------------------------------------------------------
 update_apply_latest() {
     echo "Aetulla update (channel: latest)"
@@ -439,6 +449,8 @@ update_apply_latest() {
     c_curl=$(cur_or "$(tag_of "$(ctr_image ollama-keepalive)")" "$(lock_val_eff CURL_VERSION)")
     c_pw=$(cur_or "$(ctr_pw_version playwright)" "$(lock_val_eff PLAYWRIGHT_VERSION)")
     c_q=$(cur_or "$(tag_of "$(ctr_image mem0_store)")" "$(lock_val_eff QDRANT_VERSION)")
+    local c_ll d_ll; c_ll=$(cur_or "$(tag_of "$(ctr_image litellm)")" "$(lock_val_eff LITELLM_VERSION)")
+    d_ll=$(img_digest "$(ctr_image litellm)"); [[ -n $d_ll ]] || d_ll=$(lock_val_eff LITELLM_DIGEST)
     local old_py old_mem0 old_stt; old_py=$(lock_get PY_BASE_DIGEST); old_mem0=$(lock_get MEM0_BASE_DIGEST); old_stt=$(lock_get STT_BASE_DIGEST)
 
     # 1 lowest risk first: the curl sidecar
@@ -474,6 +486,8 @@ update_apply_latest() {
     fi
     # 4 n8n (direct jump; the backup above is the safety net)
     want n8n && [[ -n $T_N8N && $T_N8N != "$c_n8n" ]] && apply_component n8n n8n pull "N8N_VERSION=$T_N8N" "$c_n8n" "$T_N8N"
+    # 4b LiteLLM gateway (OPTIONAL: only while its container runs)
+    apply_litellm_if_installed "$c_ll" "$d_ll"
     # 5 Open WebUI: pre-check + REQUIRED filter-recall; failure restores its image AND its DB
     want open-webui && [[ -n $T_OWUI && $T_OWUI != "$c_owui" ]] && apply_component open-webui open-webui pull "OPENWEBUI_VERSION=$T_OWUI" "$c_owui" "$T_OWUI" pre_open_webui
     # 6 mem0 (rebuild from newest upstream base + patch-source check)
