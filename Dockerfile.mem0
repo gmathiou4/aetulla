@@ -18,3 +18,6 @@ COPY config.py.patched /usr/src/openmemory/app/routers/config.py
 # chat model (LLM_MODEL) via Ollama's OpenAI-compatible endpoint. Fixes the
 # 'Completions'/AttributeError noise logged on every inferred write.
 COPY categorization.py.patched /usr/src/openmemory/app/utils/categorization.py
+
+# Patch 4: DELETE /api/v1/memories/ also removes the vector (upstream only soft-deletes in SQL; the Open WebUI filter reads Qdrant directly).
+COPY memories.py.patched /usr/src/openmemory/app/routers/memories.py

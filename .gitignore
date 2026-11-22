@@ -11,6 +11,7 @@
 !/memory.py.patched
 !/config.py.patched
 !/categorization.py.patched
+!/memories.py.patched
 !/assets/
 !/bin/
 !/installer/

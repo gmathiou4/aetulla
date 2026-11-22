@@ -147,14 +147,33 @@ class Filter:
                 timeout=self.valves.timeout,
             )
             r.raise_for_status()
-            hits = r.json().get("result", [])
             # payload text lives under .payload.data (confirmed against live store)
-            return [
-                h["payload"]["data"] for h in hits if h.get("payload", {}).get("data")
-            ]
+            hits = [h for h in r.json().get("result", []) if h.get("payload", {}).get("data")]
+            hits = self._only_active(hits)
+            return [h["payload"]["data"] for h in hits]
         except Exception as e:
             self._log("recall failed:", e)
             return []
+
+    def _only_active(self, hits: list) -> list:
+        """Soft-delete guard. OpenMemory's DELETE / archive / pause only change the SQL state; the Qdrant vector stays. Keep a hit ONLY if
+        GET /api/v1/memories/{id} says state == 'active'. Fail CLOSED: 404 (no SQL row), any other state, or any error -> the hit is dropped
+        (an error drops ALL hits: no recall is better than recalling something the user deleted)."""
+        kept = []
+        for h in hits:
+            try:
+                r = requests.get(
+                    f"{self.valves.openmemory_url}/api/v1/memories/{h['id']}",
+                    timeout=self.valves.timeout,
+                )
+                if r.status_code == 200 and r.json().get("state") == "active":
+                    kept.append(h)
+                else:
+                    self._log("dropped non-active/unknown memory", h["id"], r.status_code)
+            except Exception as e:
+                self._log("state check failed, dropping all recalled memories:", e)
+                return []
+        return kept
 
     def _store(self, text: str):
         """Inferred store via OpenMemory REST. Fire-and-forget; never breaks the chat."""
