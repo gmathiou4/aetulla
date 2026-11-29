@@ -1,7 +1,7 @@
 """
 title: Mem0 Memory
 author: yorgos
-version: 1.1.0
+version: 1.1.1
 description: >
   Ambient long-term memory via local OpenMemory + Qdrant + Ollama.
   inlet  = semantic recall (Ollama embed -> Qdrant filtered vector search -> inject).
@@ -12,9 +12,13 @@ description: >
   first 4 tokens plus the tail (WARN "truncating input prompt ... keep=4"); a block at the
   front is the first thing lost. The outlet also reads the assistant text from the
   structured `output` array when `content` is empty (Open WebUI >= 0.10).
+  1.1.1: the outlet strips the injected recall block before storing. For API chats (no
+  saved chat) Open WebUI hands the outlet the inlet-modified messages, so recalled
+  memories would otherwise be stored again as if the user had said them.
 requirements: requests
 """
 
+import re
 import requests
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -41,6 +45,13 @@ def _text_of(msg: dict) -> str:
                 )
             )
     return "\n".join(t for t in texts if t.strip())
+
+
+_RECALL_BLOCK = re.compile(
+    r"\[Recalled from the user's long-term memory\..*?"
+    r"\[End of recalled memory\. The user's message follows\.\]\n\n",
+    re.S,
+)
 
 
 class Filter:
@@ -253,7 +264,7 @@ class Filter:
             )
             if not last_user:
                 return body
-            u = _text_of(last_user)
+            u = _RECALL_BLOCK.sub("", _text_of(last_user))
             if len(u.strip()) < self.valves.min_chars_to_store:
                 return body
             a = _text_of(last_asst) if last_asst else ""

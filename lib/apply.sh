@@ -40,6 +40,34 @@ lock_set() { # lock_set KEY VALUE  (in the working lock, atomically)
 }
 revert_lock() { local p; for p in $1; do lock_set "${p%%=*}" "${p#*=}"; done; }   # "K=old K2=old2"
 
+# resolved.lock is written after EVERY component that passed its health check, so an interrupted run keeps them.
+persist_lock() {
+    cp "$AET_WORK_LOCK" "$AET_LOCK_RESOLVED.tmp" && chmod 600 "$AET_LOCK_RESOLVED.tmp" && mv "$AET_LOCK_RESOLVED.tmp" "$AET_LOCK_RESOLVED"
+}
+# Migrations run when the new container STARTS, so the high-water mark is raised before that, and put back only
+# after the old data was restored. AET_HW_UNDO = "KEY=old ..." for the component in flight.
+AET_HW_UNDO=""
+AET_INFLIGHT=""
+hw_raise() { # hw_raise "K=new ..."
+    local p k old; AET_HW_UNDO=""
+    for p in $1; do
+        k=${p%%=*}; [[ " ${HW_KEYS[*]} " == *" $k "* ]] || continue
+        old=$(env_get "$(hw_file)" "$k"); [[ -n "$old" ]] || old=$(lock_val_eff "$k")
+        AET_HW_UNDO="$AET_HW_UNDO $k=$old"
+        hw_set "$k" "${p#*=}"
+    done
+}
+hw_undo() { local p; for p in $AET_HW_UNDO; do hw_set "${p%%=*}" "${p#*=}" reset; done; AET_HW_UNDO=""; }
+on_interrupt() { # on_interrupt SIGNAL
+    trap - INT TERM
+    echo; bad "interrupted ($1)${AET_INFLIGHT:+ while updating $AET_INFLIGHT}"
+    info "components that passed their health check are recorded in $AET_LOCK_RESOLVED"
+    if [[ -n "$AET_INFLIGHT" ]]; then
+        warn "$AET_INFLIGHT may be half-updated and its data migrated: re-run 'aetulla update', or 'aetulla rollback' (${BK:-latest backup})"
+    fi
+    exit 130
+}
+
 # `docker pull` IS the existence check. One retry on transient errors; LAST_ERR = last line docker printed.
 LAST_ERR=
 is_transient() { # 429 / 5xx / timeouts / resets
@@ -149,7 +177,8 @@ apply_health() { # apply_health COMPONENT -> 0 healthy; failures are listed in F
         n8n)         wait_for n8n 180 http200 "http://127.0.0.1:$(env_get "$env" N8N_PORT 5678)/healthz"
                      wait_for n8n-data 60 hc_n8n_data ;;
         open-webui)  wait_for open-webui 300 hc_openwebui; wait_for mem0-filter 30 hc_filter
-                     wait_for filter-recall 120 hc_filter_recall ;;
+                     wait_for filter-recall 120 hc_filter_recall
+                     if [[ $AET_CHAT_BASELINE == ok ]]; then chat_check 60; fi ;;
         mem0)        wait_for mem0 120 http200 "http://127.0.0.1:$(env_get "$env" MEM0_PORT 8765)/docs"
                      wait_for memory-recall 90 hc_recall ;;
         litellm)     wait_for litellm 120 hc_litellm ;;
@@ -179,6 +208,7 @@ pre_open_webui() {
             bad "open-webui: could not fetch embedding model '$model' — not upgrading"; return 1
         fi
     fi
+    chat_baseline          # last thing before the container is replaced
 }
 # mem0: our 3 files REPLACE upstream files wholesale. If upstream changed any of them, our copy would
 # silently drop their change -> stop for this component and keep the current image.
@@ -221,6 +251,7 @@ rollback_component() { # rollback_component NAME "svc ..." "K=old ..."
     if [[ -n "$only" ]]; then
         RESTORE_ONLY=$only restore_data "$BK" >>"$AET_LOG" 2>&1 || { bad "$name: data restore FAILED — left stopped, backup $BK"; return 1; }
     fi
+    hw_undo                # data is back (or the component has none): the mark follows it
     for s in $svcs; do   # locally built images come back from the tag backup_create made
         [[ -f "$BK/local-images.env" ]] && { id=$(sed -n "s/^$s=//p" "$BK/local-images.env"); [[ -n "$id" ]] && docker tag "$id" "$(local_image_name "$s")"; }
     done
@@ -261,20 +292,22 @@ apply_component() { # apply_component NAME "svc ..." pull|build|build-only "K=ne
     if [[ -n "$pre" ]] && ! $pre; then
         revert_lock "$oldkv"; res_add "$name" "$old" "$new" skipped "pre-check failed; current version kept"; AET_APPLY_FAILED=1; return 1
     fi
-    if [[ $mode == build-only ]]; then ok "$name: image built (not started: voice profile stays off)"; res_add "$name" "$old" "$new" updated "built only"; return 0; fi
+    if [[ $mode == build-only ]]; then ok "$name: image built (not started: voice profile stays off)"; persist_lock; res_add "$name" "$old" "$new" updated "built only"; return 0; fi
+    AET_INFLIGHT=$name; hw_raise "$kv"
     # shellcheck disable=SC2086
-    dc up -d --no-deps $svcs >>"$AET_LOG" 2>&1 || { FAILED=(compose-up); rollback_component "$name" "$svcs" "$oldkv"; res_add "$name" "$old" "$new" "rolled back" "docker compose up failed (see log)"; AET_APPLY_FAILED=1; return 1; }
+    dc up -d --no-deps $svcs >>"$AET_LOG" 2>&1 || { FAILED=(compose-up); rollback_component "$name" "$svcs" "$oldkv"; res_add "$name" "$old" "$new" "rolled back" "docker compose up failed (see log)"; AET_APPLY_FAILED=1; AET_INFLIGHT=""; return 1; }
     if apply_health "$AET_HK"; then
         # stateful services: keep the log of a SUCCESSFUL start too (it shows the migrations that ran)
         # shellcheck disable=SC2086
         case $name in open-webui|n8n|mem0) save_ctr_logs $svcs ;; esac
         local s; for s in $svcs $extra; do lock_set "IMG_$(echo "$s" | tr 'a-z-' 'A-Z_')" "$(docker inspect -f '{{.Image}}' "$s" 2>/dev/null || docker image inspect -f '{{.Id}}' "$(local_image_name "$s")" 2>/dev/null)"; done
+        persist_lock; AET_INFLIGHT=""; AET_HW_UNDO=""
         res_add "$name" "$old" "$new" updated ""; return 0
     fi
     local why="health check failed: ${FAILED[*]}"        # captured BEFORE the rollback re-runs the checks
     if rollback_component "$name" "$svcs" "$oldkv"; then res_add "$name" "$old" "$new" "rolled back" "$why"
     else res_add "$name" "$old" "$new" "ROLLBACK FAILED" "$why; backup $BK"; fi
-    AET_APPLY_FAILED=1; return 1
+    AET_APPLY_FAILED=1; AET_INFLIGHT=""; return 1
 }
 
 # --- Qdrant: one minor at a time, verify collections after each step --------------------------
@@ -310,6 +343,7 @@ apply_qdrant() { # apply_qdrant "1.13.6 1.14.1 ..." OLD
         docker stop mem0_store >/dev/null 2>&1
         qd_tar "$tgz" || { bad "qdrant: volume backup failed — not upgrading"; dc up -d --no-deps --no-build mem0_store mem0 >>"$AET_LOG" 2>&1; res_add qdrant "$prev" "$step" failed "volume backup failed"; return 1; }
         lock_set QDRANT_VERSION "$step"
+        AET_INFLIGHT="qdrant $step"; hw_raise "QDRANT_VERSION=$step"
         info "qdrant: $prev -> $step"
         reason="step $step failed"
         if run_retry dc pull -q mem0_store && dc up -d --no-deps mem0_store >>"$AET_LOG" 2>&1; then
@@ -317,7 +351,7 @@ apply_qdrant() { # apply_qdrant "1.13.6 1.14.1 ..." OLD
             post=$(qd_state 2>/dev/null)
             if qd_ready && [[ "$pre" == "$post" ]]; then
                 if ! forced qdrant-step; then
-                    ok "qdrant $step: ready, collections identical: $(echo "$post" | sed 's/ vectors=.*//' | tr '\n' ';')"; prev=$step; continue
+                    ok "qdrant $step: ready, collections identical: $(echo "$post" | sed 's/ vectors=.*//' | tr '\n' ';')"; prev=$step; persist_lock; AET_INFLIGHT=""; continue
                 fi
                 warn "qdrant $step: healthy and identical — FORCING a failure now (HEALTH_FORCE_FAIL=qdrant-step) to exercise the restore"
                 reason="forced failure after a healthy step (HEALTH_FORCE_FAIL=qdrant-step)"
@@ -332,6 +366,7 @@ apply_qdrant() { # apply_qdrant "1.13.6 1.14.1 ..." OLD
         local t=0; until qd_ready; do sleep 3; t=$((t+3)); [[ $t -ge 120 ]] && break; done
         post=$(qd_state 2>/dev/null)
         info "qdrant image now: $(ctr_image mem0_store)   counts: $(echo "$post" | sed 's/ vectors=.*//' | tr '\n' ';')"
+        [[ "$post" == "$pre" ]] && { hw_undo; AET_INFLIGHT=""; }
         if [[ "$post" == "$pre" ]]; then ok "qdrant back on $prev (tar restored), collections identical to before"; res_add qdrant "$prev" "$step" "rolled back" "$reason"
         else bad "qdrant NOT verified after restore — backup $BK ($tgz)"; res_add qdrant "$prev" "$step" "ROLLBACK FAILED" "$reason; backup $BK/$tgz"; fi
         dc up -d --no-deps --no-build mem0 >>"$AET_LOG" 2>&1
@@ -440,6 +475,7 @@ update_apply_latest() {
     if [[ -s "$AET_MODELS_TODO" ]]; then what="${what:+$what; }models: $(grep -vc '^DERIVED|' "$AET_MODELS_TODO") pull(s), $(grep -c '^DERIVED|' "$AET_MODELS_TODO") rebuild(s)"; fi
     echo; echo "  Backup first (DBs, open-webui files, every Qdrant collection, image tags); each component is rolled back on its own if its health check fails."
     confirm "Proceed with: $what ?" || { echo "  aborted, nothing changed"; rm -f "$AET_WORK_LOCK"; return 1; }
+    trap 'on_interrupt INT' INT; trap 'on_interrupt TERM' TERM
     backup_create || die "backup failed — nothing was changed"
     cp "$(eff_lock)" "$BK/versions.prev.lock"; eff_lock > "$BK/versions.prev.lock.src"
     info ".env: $(env_merge)"
@@ -509,9 +545,14 @@ update_apply_latest() {
     lock_set OLLAMA_VERSION "$(curl -fsS -m 5 "$(ollama_url)/api/version" | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["version"])' 2>/dev/null)"
     mv "$AET_WORK_LOCK" "$AET_LOCK_RESOLVED" && chmod 600 "$AET_LOCK_RESOLVED"
     hw_bump "$AET_LOCK_RESOLVED"     # migrated data can not go back: remember the highest versions that ran
+    trap - INT TERM
     echo; echo "━━━ Aetulla update: summary ━━━"
     print_rows "$AET_RESULTS" 40 component old new status detail | tee -a "$AET_LOG"
     echo "  backup: $BK    lock: $AET_LOCK_RESOLVED    log: $AET_LOG"
+    local owui_changed=0
+    grep -qE '^open-webui\|[^|]*\|[^|]*\|(updated|rolled back)\|' "$AET_RESULTS" && owui_changed=1
+    update_notes "$owui_changed"
+    health_e2e || AET_APPLY_FAILED=1      # after models and derived models: the last thing that can break chat
     rm -f "$AET_RESULTS" "$PLAN_FILE" "$AET_MODELS_TODO"
     (( AET_APPLY_FAILED == 0 ))
 }

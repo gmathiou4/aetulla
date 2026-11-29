@@ -58,7 +58,8 @@ def seed_function(con: sqlite3.Connection, fixture: dict, valves: dict):
 
 def seed_model(con: sqlite3.Connection, fixture: dict, llm_model: str):
     now = int(time.time())
-    fixture["base_model_id"] = llm_model
+    # Open WebUI matches base ids exactly at chat time: an untagged Ollama name gives "Model not found"
+    fixture["base_model_id"] = llm_model if ":" in llm_model else f"{llm_model}:latest"
     con.execute(
         """
         INSERT INTO model (id, user_id, base_model_id, name, params, meta, is_active, updated_at, created_at)

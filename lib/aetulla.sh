@@ -5,9 +5,11 @@
 #   * The image tags in docker-compose.yml ARE the tested version set. Nothing floats.
 #   * User state = .env + named volumes. Nothing here overwrites either without a backup.
 #   * Never a bare `docker compose up`: services are always named (CORE_SERVICES).
-#   * Health checks are READ-ONLY (no memory writes, no chat/LLM calls).
+#   * Health checks are READ-ONLY (no memory writes). One exception: the chat probe sends ONE short chat
+#     through Open WebUI (too short to be stored), and only when its models are already resident.
 #   * Ollama is never upgraded or restarted; we only report if it is old.
-#   * No API keys. Network is optional: offline => say so and exit 0.
+#   * No API keys needed, except the optional Open WebUI key file for the chat probe.
+#     Network is optional: offline => say so and exit 0.
 #   * bash 3.2 compatible (macOS): no associative arrays, no mapfile.
 
 # --- helpers (never eval, never print env values) ----------------------------
@@ -489,6 +491,105 @@ health_all() { # sets FAILED
     [[ ${#FAILED[@]} -eq 0 ]]
 }
 
+# Every active custom model must name its base model EXACTLY (with the tag). Open WebUI lists a model whose base
+# is `name` while Ollama serves `name:latest`, but every chat with it then fails with "Model not found".
+hc_model_ids() {
+    local tags
+    tags=$(curl -fsS -m 10 "$(ollama_url)/api/tags" | python3 -I -c 'import sys,json;print(" ".join(m["name"] for m in json.load(sys.stdin)["models"]))') || return 1
+    docker exec -e TAGS="$tags" open-webui python3 -c '
+import os, sqlite3
+tags = set(os.environ["TAGS"].split())
+db = sqlite3.connect("file:/app/backend/data/webui.db?mode=ro", uri=True)
+bad = [f"{i} -> {b}" for i, b in db.execute("select id, base_model_id from model where is_active=1 and base_model_id is not null")
+       if b not in tags and b + ":latest" in tags]
+print("base model id lacks its tag: " + "; ".join(bad) if bad else "base model ids ok")
+raise SystemExit(1 if bad else 0)'
+}
+
+# --- end-to-end chat probe: the same path a user takes (Open WebUI API -> filter -> Ollama) ----
+chat_key_file() { echo "${AETULLA_OWUI_KEY_FILE:-$AET_STATE/owui-api-key}"; }
+# The probe must NEVER load (and so never evict) a model. It runs only while every model the request touches is
+# already resident: the chat model's base AND the embedder the memory filter calls on each chat.
+chat_model() { env_get "$AET_ROOT/.env" AETULLA_CHAT_MODEL qwen-25-memory; }
+chat_base_model() { # the Ollama model behind the chat model (the id itself when it has no base)
+    docker exec -e M="$(chat_model)" open-webui python3 -c '
+import os, sqlite3
+m = os.environ["M"]
+r = sqlite3.connect("file:/app/backend/data/webui.db?mode=ro", uri=True).execute("select base_model_id from model where id=?", (m,)).fetchone()
+print(r[0] if r and r[0] else m)'
+}
+resident_models() { curl -fsS -m 10 "$(ollama_url)/api/ps" | python3 -I -c 'import sys,json;print("\n".join(m["name"] for m in json.load(sys.stdin)["models"]))'; }
+# rc 0 = the probe may run; rc 3 = skip (reason on stdout). Untagged names mean :latest, so a base id that lost its
+# tag is still probed (and fails) instead of being skipped.
+chat_precheck() {
+    [[ -s "$(chat_key_file)" ]] || { echo "no Open WebUI API key in $(chat_key_file) (see .env.example)"; return 3; }
+    local base loaded m
+    base=$(chat_base_model) && [[ -n "$base" ]] || { echo "cannot read the base model of $(chat_model)"; return 3; }
+    loaded=$(resident_models) || { echo "cannot list resident models"; return 3; }
+    for m in "$base" "$(env_get "$AET_ROOT/.env" EMBED_MODEL nomic-embed-text)"; do
+        [[ "$m" == *:* ]] || m="$m:latest"
+        grep -qxF "$m" <<< "$loaded" || { echo "$m is not resident (the probe never loads a model)"; return 3; }
+    done
+}
+chat_check() { # chat_check TIMEOUT_S : a skip is a loud warning, only a real failure lands in FAILED
+    local why
+    why=$(chat_precheck) || { warn "chat: SKIPPED, NOT VERIFIED — $why"; return 0; }
+    wait_for chat "$1" hc_chat
+}
+# Taken BEFORE Open WebUI is replaced: a rollback is justified only if chat worked then and fails afterwards.
+AET_CHAT_BASELINE=""      # ok | broken | skip
+chat_baseline() {
+    local why
+    if ! why=$(chat_precheck); then AET_CHAT_BASELINE=skip; warn "chat baseline: SKIPPED ($why) — a chat failure will not trigger a rollback"
+    elif why=$(hc_chat 2>&1); then AET_CHAT_BASELINE=ok; ok "chat baseline: works before the update"
+    else AET_CHAT_BASELINE=broken; warn "chat baseline: ALREADY BROKEN before the update ($why) — no rollback for it"; fi
+    return 0
+}
+
+# The prompt MUST stay shorter than the memory filter's min_chars_to_store (24), so nothing is ever stored.
+CHAT_PROBE_PROMPT="Reply: ok"
+hc_chat() {
+    local key model port
+    key=$(head -n1 "$(chat_key_file)" | tr -d '[:space:]')
+    model=$(chat_model)
+    port=$(env_get "$AET_ROOT/.env" OPEN_WEBUI_PORT 3000)
+    # the key goes through a curl config on a file descriptor: never on a command line, never in a log
+    curl -sS -m "${AETULLA_CHAT_TIMEOUT:-300}" -K <(printf 'header = "Authorization: Bearer %s"\n' "$key") \
+        -H 'Content-Type: application/json' -w '\n%{http_code}' \
+        -d "{\"model\":\"$model\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"$CHAT_PROBE_PROMPT\"}],\"params\":{\"max_tokens\":16}}" \
+        "http://127.0.0.1:$port/api/chat/completions" | MODEL="$model" python3 -I -c '
+import json, os, sys
+body, _, code = sys.stdin.read().rpartition("\n")
+m = os.environ["MODEL"]
+try:
+    d = json.loads(body)
+except ValueError:
+    d = {}
+reply = ""
+if code == "200" and d.get("choices"):
+    reply = (d["choices"][0].get("message") or {}).get("content") or ""
+if reply.strip():
+    print(f"{m}: reply received"); raise SystemExit(0)
+why = d.get("detail") or d.get("error") or "empty reply"
+print(f"{m}: HTTP {code}: {str(why)[:160]}"); raise SystemExit(1)'
+}
+# Not part of health_all: it must not block `update` from starting (the update may be the fix). It is reported
+# loudly and makes the command exit non-zero. Rollback is decided separately, against chat_baseline.
+health_e2e() {
+    FAILED=()
+    wait_for model-ids 0 hc_model_ids
+    chat_check 0                         # 0 = one attempt, no retries
+    [[ ${#FAILED[@]} -eq 0 ]] || { bad "END-TO-END CHAT CHECK FAILED: ${FAILED[*]} — users cannot chat"; return 1; }
+}
+
+# Printed after every update. $1 = 1 when Open WebUI changed version during this run.
+update_notes() {
+    [[ "${1:-0}" == 1 ]] && warn "Open WebUI changed version: hard-refresh open browser tabs (Ctrl+Shift+R)"
+    [[ "$(docker info --format '{{.OperatingSystem}}' 2>/dev/null)" == "Docker Desktop" ]] \
+        && warn "Docker Desktop auto-update should be OFF (it can restart the engine mid-update)"
+    return 0
+}
+
 # n8n: a failed migration is not worth a full rollback if a fresh volume works.
 n8n_recover() {
     local old ts helper; ts=$(date +%Y%m%d-%H%M%S); old="$(vol n8n_data)_old_$ts"; helper=$(helper_image)
@@ -579,6 +680,23 @@ hw_bump() { # hw_bump LOCKFILE [reset]  raise (or, with reset, set) the marks to
         fi
     done
 }
+hw_set() { # hw_set KEY VALUE [reset]  one mark; non-HW keys are ignored
+    [[ " ${HW_KEYS[*]} " == *" $1 "* && -n "$2" ]] || return 0
+    local t; t=$(mktemp); echo "$1=$2" > "$t"; hw_bump "$t" "${3:-}"; rm -f "$t"
+}
+# An existing container (running OR stopped) newer than the lock means the lock is stale (interrupted update):
+# recreating it from the lock would run old code on a migrated DB.
+ctr_check() {
+    local pair c k have eff
+    for pair in open-webui:OPENWEBUI_VERSION n8n:N8N_VERSION mem0_store:QDRANT_VERSION; do
+        c=${pair%%:*}; k=${pair#*:}
+        have=$(ctr_image "$c"); [[ -n "$have" ]] || continue
+        have=$(tag_of "$have"); eff=$(lock_val_eff "$k")
+        if [[ -n "$eff" ]] && ver_lt "$eff" "$have"; then
+            die "refusing to start: $c exists at $have but the lock says $k=$eff (interrupted update?). Set $k=$have in $(eff_lock), or 'aetulla rollback'."
+        fi
+    done
+}
 hw_check() { # die if the effective lock is older than a version that already migrated the data
     local hw k eff old; hw=$(hw_file)
     [[ -f "$hw" ]] || { [[ -f "$AET_LOCK_RESOLVED" ]] && hw_bump "$AET_LOCK_RESOLVED"; return 0; }   # first run: trust resolved.lock
@@ -595,6 +713,7 @@ cmd_up() {
     preflight_light
     use_effective_lock
     hw_check
+    ctr_check
     dc up -d "${CORE_SERVICES[@]}" && dc ps
 }
 
@@ -622,6 +741,7 @@ lock_promote() {
     for c in "${CORE_SERVICES[@]}"; do is_running "$c" || die "$c is not running — promote only after a healthy run"; done
     health_all || die "health check failed (${FAILED[*]}) — not promoting"
     hc_filter_recall >/dev/null 2>&1; k=$?; [[ $k == 0 || $k == 3 ]] || die "filter-recall failed — not promoting"
+    health_e2e || die "chat check failed — not promoting"
     # what runs must be what the lock says (else we would pin a version nobody tested)
     for c in "open-webui:OPENWEBUI_VERSION" "n8n:N8N_VERSION" "mem0_store:QDRANT_VERSION" "ollama-keepalive:CURL_VERSION"; do
         key=${c#*:}; tag=$(tag_of "$(ctr_image "${c%%:*}")")
@@ -662,6 +782,7 @@ cmd_status() {
     done
     health_all
     local rc=$?
+    health_e2e || rc=1
     ollama_advice
     echo "  last backup: $(latest_backup)"
     return $rc
@@ -742,9 +863,12 @@ update_apply_pins() {
         return 1
     fi
     dc build -q mem0 web-extractor playwright >/dev/null 2>&1 || { bad "image build failed"; do_rollback "$bk"; return 1; }
+    local owui_new=0
+    [[ "$(ctr_image open-webui)" == "$(compose_image open-webui)" ]] || { owui_new=1; chat_baseline; }
     dc up -d "${CORE_SERVICES[@]}" >/dev/null 2>&1 || { bad "compose up failed"; do_rollback "$bk"; return 1; }
     N8N_RESET=""
     health_all
+    if [[ $owui_new == 1 && $AET_CHAT_BASELINE == ok ]]; then chat_check 60; fi
     # n8n alone failing is recoverable (fresh volume); anything else means rollback
     if [[ ${#FAILED[@]} -eq 1 && "${FAILED[0]}" == n8n ]]; then n8n_recover && FAILED=(); fi
     if [[ ${#FAILED[@]} -gt 0 ]]; then
@@ -767,5 +891,9 @@ update_apply_pins() {
     if [[ "$GIT_MODE" == dev ]]; then echo "  git: skipped ($GIT_REASON)"; fi
     if [[ -n "${N8N_RESET:-}" ]]; then warn "n8n was reset (migration failed): $N8N_RESET"; fi
     echo "  backup: $bk"
+    local owui_changed=0
+    [[ "$(grep -A1 '^  open-webui:' "$bk/images.prev.yml" | sed -n 's/^    image: //p')" == "$(ctr_image open-webui)" ]] || owui_changed=1
+    update_notes "$owui_changed"
     ollama_advice
+    health_e2e
 }
