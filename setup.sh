@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-shot installer: ≤3 questions -> .env -> models -> stack up -> seed ->
+# One-shot installer: ≤2 questions -> .env -> models -> stack up -> seed ->
 # verify -> smoke test -> green/red summary.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -25,21 +25,18 @@ echo ""
 # take every default rather than let `read` hit EOF, which under `set -e`
 # would kill the script before printing anything useful.
 if [[ -t 0 ]]; then
-    # ── Question 1/3: user id ───────────────────────────────────────────
+    # ── Question 1/2: user id ───────────────────────────────────────────
     read -r -p "Memory namespace / username [default_user]: " MEM0_USER_ID
 
-    # ── Question 2/3: timezone ──────────────────────────────────────────
+    # ── Question 2/2: timezone ──────────────────────────────────────────
     DEFAULT_TZ=$(cat /etc/timezone 2>/dev/null || echo "Europe/Prague")
     read -r -p "Timezone [${DEFAULT_TZ}]: " TZ_INPUT
 
-    # ── Question 3/3: optional models ────────────────────────────────────
-    read -r -p "Pull optional models (coder, reasoning)? [y/N] " PULL_OPT_REPLY
 else
     warn "No interactive terminal detected — using defaults for all prompts."
     DEFAULT_TZ=$(cat /etc/timezone 2>/dev/null || echo "Europe/Prague")
     MEM0_USER_ID=""
     TZ_INPUT=""
-    PULL_OPT_REPLY=""
 fi
 
 # Identity of this instance. A re-run keeps what the existing .env had (changing it would hide the stored memories);
@@ -72,11 +69,6 @@ for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PO
     if [[ -n "$v" ]]; then export "AET_SET_$k=$v"; fi
 done
 TZ_VALUE="${TZ_INPUT:-$DEFAULT_TZ}"
-if [[ "$PULL_OPT_REPLY" =~ ^[Yy]$ ]]; then
-    export PULL_OPTIONAL=all
-else
-    export PULL_OPTIONAL=none
-fi
 
 echo ""
 echo "=== [1/6] Detecting Ollama host URL ==="
@@ -218,7 +210,7 @@ docker cp installer/fixtures "${CTR}open-webui":/tmp/fixtures
 # own self-test below.
 if docker exec "${CTR}open-webui" python3 /tmp/seed_openwebui.py \
     --db /app/backend/data/webui.db \
-    --llm-model "${LLM_MODEL:-qwen2.5:14b-instruct}" \
+    --llm-model "${LLM_MODEL:-qwen3:8b}" \
     --mem0-user-id "${MEM0_USER_ID}" \
     --qdrant-collection "${QDRANT_COLLECTION:-openmemory_default}" \
     --embed-model "${EMBED_MODEL:-nomic-embed-text}" \

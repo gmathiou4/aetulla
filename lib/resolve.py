@@ -214,8 +214,8 @@ def ollama_manifest_url(name):
 
 
 def split_model(base):
-    """'qwen2.5' -> registry.ollama.ai, library/qwen2.5 ; 'hf.co/ns/m' -> hf.co, ns/m.
-    A first segment is a host only if more path follows it (so 'qwen2.5:7b' is NOT a host)."""
+    """'qwen3' -> registry.ollama.ai, library/qwen3 ;'hf.co/ns/m' -> hf.co, ns/m.
+    A first segment is a host only if more path follows it (so 'qwen3:8b' is NOT a host)."""
     parts = base.split("/")
     if len(parts) > 1 and ("." in parts[0] or ":" in parts[0]):
         return parts[0], "/".join(parts[1:])

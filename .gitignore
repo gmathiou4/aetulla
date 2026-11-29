@@ -12,6 +12,7 @@
 !/config.py.patched
 !/categorization.py.patched
 !/memories.py.patched
+!/patch_mem0_ollama.py
 !/assets/
 !/bin/
 !/config/

@@ -1,11 +1,11 @@
 """
 title: Mem0 Memory
 author: aetulla
-version: 1.2.1
+version: 1.2.2
 description: >
   Ambient long-term memory via local OpenMemory + Qdrant + Ollama.
   inlet  = semantic recall (Ollama embed -> Qdrant filtered vector search -> inject).
-  outlet = inferred store (OpenMemory REST, qwen2.5:14b fact extraction).
+  outlet = inferred store (OpenMemory REST, local LLM fact extraction).
   Fully local. No OpenAI. No per-read LLM pass.
   1.1.0: recalled memories are injected next to the LAST user message instead of the
   front of the prompt, because Ollama truncates an over-long prompt by keeping only the
@@ -108,7 +108,7 @@ class Filter:
         )
         infer: bool = Field(
             default=True,
-            description="True = qwen2.5:14b extracts facts (clean, 1 GPU pass/turn). False = raw store (fast, noisy).",
+            description="True = the local LLM extracts facts (clean, 1 GPU pass/turn). False = raw store (fast, noisy).",
         )
         min_chars_to_store: int = Field(
             default=24,

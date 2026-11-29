@@ -140,7 +140,7 @@ DEFAULT_EXTRACTION_RULE = "Preserve negations exactly; Greeklish 'den/dn' = not.
 def llm_section():
     """The LLM block from env. LLM_PROVIDER=openai = OpenAI-compatible client pointed at the LiteLLM gateway (api_key stays an `env:` reference, never copied into the DB).
     It can NEVER point at api.openai.com: a missing LLM_BASE_URL defaults to the internal gateway and a public OpenAI URL is refused."""
-    model = os.environ.get("LLM_MODEL", "qwen2.5:14b-instruct")
+    model = os.environ.get("LLM_MODEL", "qwen3:8b")
     if os.environ.get("LLM_PROVIDER", "ollama") == "openai":
         base = os.environ.get("LLM_BASE_URL") or "http://litellm:4000/v1"
         if "openai.com" in base or not base.startswith("http://"):

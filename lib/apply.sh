@@ -429,7 +429,7 @@ apply_models() {
 list_id() { ollama list 2>/dev/null | awk -v n="$1" '$1==n || $1==n":latest" {print $2}'; }   # the ID `ollama list` shows
 apply_derived() {
     local n base mf want ctx llm old_id
-    llm=$(env_get "$AET_ROOT/.env" KEEPALIVE_MODEL "$(env_get "$AET_ROOT/.env" LLM_MODEL qwen2.5:14b-instruct)")   # the warm model to restore (LLM_MODEL may be an alias or the chat model)
+    llm=$(env_get "$AET_ROOT/.env" KEEPALIVE_MODEL "$(env_get "$AET_ROOT/.env" LLM_MODEL qwen3:8b)")   # the warm model to restore (LLM_MODEL may be an alias or the chat model)
     while IFS='|' read -r _ n base; do
         mf="$AET_MODELFILES/$n.Modelfile"
         want=$(sed -n 's/^PARAMETER[[:space:]]\{1,\}num_ctx[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p' "$mf" | head -1)

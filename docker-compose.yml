@@ -64,9 +64,9 @@ services:
           else
             curl -sS -X POST ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}/api/generate \
               -H "Content-Type: application/json" \
-              -d '{"model":"${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen2.5:14b-instruct}}","prompt":"ok","keep_alive":"24h","stream":false}' \
+              -d '{"model":"${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen3:8b}}","prompt":"ok","keep_alive":"24h","stream":false}' \
               > /dev/null \
-              && echo "$$(date -Iseconds)] warmed ${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen2.5:14b-instruct}}" \
+              && echo "$$(date -Iseconds)] warmed ${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen3:8b}}" \
               || echo "$$(date -Iseconds)] WARN: keepalive failed";
           fi;
           sleep 1200;
@@ -216,7 +216,7 @@ services:
       - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
       - LLM_BASE_URL=${LLM_BASE_URL:-http://litellm:4000/v1}
       - LLM_API_KEY=${LITELLM_MASTER_KEY:-}                # same secret as the gateway's master key: never copied into the Mem0 DB (config stores `env:LLM_API_KEY`)
-      - LLM_MODEL=${MEM0_LLM_MODEL:-${LLM_MODEL:-qwen2.5:14b-instruct}}
+      - LLM_MODEL=${MEM0_LLM_MODEL:-${LLM_MODEL:-qwen3:8b}}
       - MEM0_EXTRACTION_RULES=${MEM0_EXTRACTION_RULES:-}   # empty = built-in negation rule; `none` = default Mem0 prompt only
       - EMBED_MODEL=${EMBED_MODEL:-nomic-embed-text}
       - EMBED_DIMS=${EMBED_DIMS:-768}

@@ -1,7 +1,6 @@
 {
   "default_model": "${AETULLA_CHAT_MODEL:-qwen-25-memory}",
   "hidden": [
-    "qwen2.5:14b-instruct",
     "qwen35-a3b-64k:latest",
     "qwen36-27b-32k:latest",
     "qwen3.5:35b-a3b",
