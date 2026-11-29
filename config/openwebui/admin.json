@@ -1,0 +1,10 @@
+{
+  "auth.enable_api_keys": true,
+  "auth.api_key.endpoint_restrictions": true,
+  "auth.api_key.allowed_endpoints": "${AETULLA_API_ENDPOINTS:-/api/chat/completions,/api/models}",
+  "task.title.enable": true,
+  "task.tags.enable": false,
+  "task.follow_up.enable": false,
+  "task.query.search.enable": true,
+  "task.query.retrieval.enable": true
+}

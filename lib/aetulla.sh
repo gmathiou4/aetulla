@@ -189,10 +189,8 @@ PY
 helper_image() { ctr_image open-webui || compose_image open-webui; }
 vol_exists() { docker volume inspect "$(vol "$1")" >/dev/null 2>&1; }
 
-backup_create() { # sets BK; writes meta.env, manifest.json, DB copies, files tgz, qdrant, images.prev.yml
-    BK="$AET_BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$BK" && chmod 700 "$BK"
-    local helper cold=() mounts=() n
+backup_dbs() { # backup_dbs DIR ["webui mem0 n8n"]  (empty list = whatever exists) -> manifest.json, DB copies, file tgz
+    local BK=$1 only=${2:-} helper cold=() mounts=() n
     helper=$(helper_image)
     for n in open-webui:webui mem0:mem0 n8n:n8n; do
         is_running "${n%%:*}" || cold+=("${n##*:}")
@@ -204,14 +202,19 @@ backup_create() { # sets BK; writes meta.env, manifest.json, DB copies, files tg
     # Running service => backed up through its live file; stopped => from a private copy.
     docker run --rm -i --network none --user 0 --entrypoint python3 "${mounts[@]}" -v "$BK:/out" \
         -v "$AET_ROOT/lib/dbfp.py:/lib/dbfp.py:ro" -e PYTHONPATH=/lib \
-        -e COLD="$(IFS=,; echo "${cold[*]}")" -e OWNER="$(id -u):$(id -g)" "$helper" - <<'PY' || return 1
+        -e COLD="$(IFS=,; echo "${cold[*]}")" -e ONLY="$only" -e OWNER="$(id -u):$(id -g)" "$helper" - <<'PY' || return 1
 import os, json, tarfile
 import dbfp
 cold = set(filter(None, os.environ["COLD"].split(",")))
 jobs = [("webui", "/v/webui/webui.db"), ("mem0", "/v/mem0/openmemory.db"), ("n8n", "/v/n8n/database.sqlite")]
+only = set(os.environ.get("ONLY", "").split())
 man = {}
 for name, src in jobs:
+    if only and name not in only:
+        continue
     if not os.path.exists(src):
+        if only:
+            raise SystemExit(f"{name}: database not found")       # asked for by name: missing is a failure
         continue
     dst = f"/out/{name}.db"
     dbfp.backup_db(src, dst, live=name not in cold)
@@ -219,7 +222,7 @@ for name, src in jobs:
     fp["bytes"] = os.path.getsize(dst)
     man[name] = fp
 files = {}
-if os.path.isdir("/v/webui"):
+if os.path.isdir("/v/webui") and (not only or "webui" in only):
     with tarfile.open("/out/webui-files.tgz", "w:gz") as t:
         for d in ("uploads", "vector_db"):
             p = f"/v/webui/{d}"
@@ -228,13 +231,19 @@ if os.path.isdir("/v/webui"):
                 files[d] = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(p) for f in fs)
 man["_files_bytes"] = files
 # n8n: everything in its volume except the DB, notably `config` (the encryptionKey). Mode 600, names/sizes only.
-man["_n8n_files"] = dbfp.backup_files_except("/v/n8n", "/out/n8n-files.tgz") if os.path.isdir("/v/n8n") else {}
+man["_n8n_files"] = (dbfp.backup_files_except("/v/n8n", "/out/n8n-files.tgz")
+                     if os.path.isdir("/v/n8n") and (not only or "n8n" in only) else {})
 json.dump(man, open("/out/manifest.json", "w"), indent=1)
 for r, ds, fs in os.walk("/out"):
     for x in ds + fs: os.chown(os.path.join(r, x), *map(int, os.environ["OWNER"].split(":")))
 bad = [n for n, v in man.items() if not n.startswith("_") and v["integrity"] != "ok"]
 raise SystemExit(f"integrity_check failed: {bad}" if bad else 0)
 PY
+}
+
+backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) or a volume tar (stopped)
+    local BK=$1 helper
+    helper=$(helper_image)
     # Qdrant is part of EVERY backup: while running, one API snapshot per collection (consistent, no
     # downtime) plus qdrant.state (collection / exact point count / vector config) so a restore can be
     # verified; a stopped store is tarred instead. The server-side snapshot is deleted once downloaded.
@@ -261,6 +270,15 @@ PY
             bad "qdrant volume tar failed"; return 1
         fi
     fi
+}
+
+backup_create() { # sets BK; writes meta.env, manifest.json, DB copies, files tgz, qdrant, images.prev.yml
+    BK="$AET_BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$BK" && chmod 700 "$BK"
+    backup_dbs "$BK" || return 1
+    backup_qdrant "$BK" || return 1
+    local coll
+    coll=$(env_get "$AET_ROOT/.env" QDRANT_COLLECTION openmemory_default)
     { echo "TS=$(basename "$BK")"; echo "GIT_MODE=$GIT_MODE"; echo "PREV_GIT_REF=$(git -C "$AET_ROOT" rev-parse HEAD 2>/dev/null)"
       echo "QDRANT_COLLECTION=$coll"; echo "PREV_QDRANT_IMAGE=$(ctr_image mem0_store)"; echo "PREV_PLAYWRIGHT=$(ctr_pw_version playwright)"; } > "$BK/meta.env"
     cp -p "$AET_ROOT/.env" "$BK/.env.bak"; chmod 600 "$BK/.env.bak"   # never in the repo root
@@ -301,6 +319,68 @@ PY
         printf '    qdrant volume tar  %s\n' "$(fmt_size "$BK/qdrant_data.tgz")"
     else
         warn "NO Qdrant data in this backup (store not running and no qdrant_data volume)"
+    fi
+}
+
+# --- `aetulla backup <target>`: THE way to back up before any change --------------------------------
+# backup AND verify in one command; exit 0 only if every requested part exists, is non-empty and reads back.
+# Writes manual-<time>-<target>/ : never rotated by update's retention, never picked up by `rollback`.
+backup_verify() { # backup_verify DIR TARGET...
+    local dir=$1; shift
+    python3 -I - "$dir" "$@" <<'PY'
+import json, os, sqlite3, sys, tarfile
+d, targets = sys.argv[1], sys.argv[2:]
+def need(name):
+    p = os.path.join(d, name)
+    if not (os.path.isfile(p) and os.path.getsize(p) > 0):
+        sys.exit(f"missing or empty: {name}")
+    return p
+def readable_tar(p):
+    try:
+        with tarfile.open(p) as t:
+            t.getmembers()
+    except (tarfile.TarError, OSError, EOFError):
+        sys.exit(f"not readable: {os.path.basename(p)}")
+for t in targets:
+    if t == "qdrant":
+        mode = open(need("qdrant.mode")).read().strip()
+        files = [need("qdrant_data.tgz")] if mode == "tar" else [
+            need(os.path.join("qdrant", f)) for f in sorted(os.listdir(os.path.join(d, "qdrant"))) if f.endswith(".snapshot")]
+        if not files:
+            sys.exit("qdrant: no collection snapshot")
+        for f in files:
+            readable_tar(f)
+        print(f"  qdrant: {len(files)} archive(s) readable")
+    else:
+        db = need(f"{t}.db")
+        r = sqlite3.connect(f"file:{db}?mode=ro&immutable=1", uri=True).execute("pragma integrity_check").fetchone()[0]
+        if r != "ok":
+            sys.exit(f"{t}: integrity_check {r}")
+        extra = {"webui": "webui-files.tgz", "n8n": "n8n-files.tgz"}.get(t)
+        if extra:
+            readable_tar(need(extra))
+        print(f"  {t}: integrity ok, {os.path.getsize(db) / 1e6:.1f} MB" + (f", {extra} readable" if extra else ""))
+PY
+}
+cmd_backup() {
+    local targets=() dbs=() t dir
+    case "${1:-}" in
+        webui|mem0|qdrant|n8n) targets=("$1") ;;
+        all) targets=(webui mem0 qdrant n8n) ;;
+        *) echo "usage: aetulla backup <webui|mem0|qdrant|n8n|all>"; return 2 ;;
+    esac
+    [[ $# -eq 1 ]] || { echo "usage: aetulla backup <webui|mem0|qdrant|n8n|all>"; return 2; }
+    preflight_light
+    umask 077
+    dir="$AET_BACKUP_ROOT/manual-$(date +%Y%m%d-%H%M%S)-$1"
+    mkdir -p "$AET_BACKUP_ROOT" && mkdir "$dir" || { bad "cannot create $dir"; return 1; }
+    for t in "${targets[@]}"; do [[ $t == qdrant ]] || dbs+=("$t"); done
+    if { (( ${#dbs[@]} == 0 )) || backup_dbs "$dir" "${dbs[*]}"; } &&
+       { [[ " ${targets[*]} " != *" qdrant "* ]] || backup_qdrant "$dir"; } &&
+       backup_verify "$dir" "${targets[@]}"; then
+        ok "BACKUP OK $dir"
+    else
+        : > "$dir/FAILED"; bad "BACKUP FAILED (kept for inspection: $dir) — do not make the change"; return 1
     fi
 }
 

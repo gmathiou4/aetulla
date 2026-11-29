@@ -14,6 +14,7 @@
 !/memories.py.patched
 !/assets/
 !/bin/
+!/config/
 !/installer/
 !/litellm/
 !/lib/

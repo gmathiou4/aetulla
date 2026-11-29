@@ -1,7 +1,7 @@
 """
 title: Mem0 Memory
 author: yorgos
-version: 1.1.1
+version: 1.2.0
 description: >
   Ambient long-term memory via local OpenMemory + Qdrant + Ollama.
   inlet  = semantic recall (Ollama embed -> Qdrant filtered vector search -> inject).
@@ -15,11 +15,15 @@ description: >
   1.1.1: the outlet strips the injected recall block before storing. For API chats (no
   saved chat) Open WebUI hands the outlet the inlet-modified messages, so recalled
   memories would otherwise be stored again as if the user had said them.
+  1.2.0: the outlet's memory write runs on a background thread. Open WebUI calls a sync
+  filter on its event loop, so the blocking write held the turn and froze the server.
+  Failed writes are logged as `AETULLA-MEM store failed: ...` (never the memory text).
 requirements: requests
 """
 
 import re
 import requests
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from pydantic import BaseModel, Field
 
@@ -52,6 +56,10 @@ _RECALL_BLOCK = re.compile(
     r"\[End of recalled memory\. The user's message follows\.\]\n\n",
     re.S,
 )
+
+
+# One worker: writes stay in order and never run on Open WebUI's event loop.
+_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aetulla-mem")
 
 
 class Filter:
@@ -187,9 +195,9 @@ class Filter:
         return kept
 
     def _store(self, text: str):
-        """Inferred store via OpenMemory REST. Fire-and-forget; never breaks the chat."""
+        """Inferred store via OpenMemory REST (runs on the writer thread). Never raises."""
         try:
-            requests.post(
+            r = requests.post(
                 f"{self.valves.openmemory_url}/api/v1/memories/",
                 json={
                     "user_id": self.valves.user_id,
@@ -198,8 +206,12 @@ class Filter:
                 },
                 timeout=self.valves.timeout,
             )
+            r.raise_for_status()
+            body = r.json()
+            if isinstance(body, dict) and body.get("error"):  # OpenMemory reports some failures with HTTP 200
+                print(f"AETULLA-MEM store failed: {str(body['error'])[:200]}", flush=True)
         except Exception as e:
-            self._log("store failed:", e)
+            print(f"AETULLA-MEM store failed: {type(e).__name__}: {str(e)[:200]}", flush=True)
 
     # ---------- Open WebUI hooks ----------
     def inlet(self, body: dict, __user__: Optional[dict] = None) -> dict:
@@ -269,8 +281,8 @@ class Filter:
                 return body
             a = _text_of(last_asst) if last_asst else ""
             # store the exchange; mem0 extracts durable facts from it
-            self._store(f"User: {u}\nAssistant: {a}".strip())
-            self._log("stored exchange")
+            _WRITER.submit(self._store, f"User: {u}\nAssistant: {a}".strip())
+            self._log("queued exchange for storing")
         except Exception as e:
             self._log("outlet error:", e)
         return body

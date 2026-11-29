@@ -184,6 +184,19 @@ else
     STATUS_OK=0
 fi
 
+# Admin account, restricted API key and settings as code: no clicks in the web UI. Existing files are never
+# overwritten. rc 3 = users already exist and ~/.aetulla/owui-admin is missing (a re-run on an old install).
+owui_rc=0
+bin/aetulla owui bootstrap || owui_rc=$?
+if [[ $owui_rc -eq 0 ]]; then
+    if bin/aetulla owui apply; then ok "Open WebUI settings applied from config/openwebui/"
+    else fail "applying config/openwebui/ failed"; STATUS_OK=0; fi
+elif [[ $owui_rc -eq 3 ]]; then
+    warn "settings not applied: see the message above"
+else
+    fail "admin/API key setup failed"; STATUS_OK=0
+fi
+
 echo ""
 echo "=== [6/6] Verifying 768-dim collection + end-to-end recall ==="
 COLLECTION="${QDRANT_COLLECTION:-openmemory_default}"
@@ -217,7 +230,7 @@ fi
 echo ""
 echo "======================================"
 if [[ "$STATUS_OK" -eq 1 ]]; then
-    echo -e "${GREEN}✅ Setup complete.${NC} Open http://localhost:${OPEN_WEBUI_PORT:-3000}, log in (first account = admin), select the memory-enabled model."
+    echo -e "${GREEN}✅ Setup complete.${NC} Open http://localhost:${OPEN_WEBUI_PORT:-3000}, sign in with the account in ~/.aetulla/owui-admin."
 else
     echo -e "${RED}❌ Setup finished with errors — see above.${NC}"
     exit 1

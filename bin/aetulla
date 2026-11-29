@@ -8,6 +8,9 @@
 #   aetulla status            versions, health, last backup, Ollama advisory
 #   aetulla up                start the core services on resolved.lock's versions (named, never a bare `compose up`)
 #   aetulla lock --promote    after a fully healthy run: versions.lock + compose defaults := what is installed
+#   aetulla backup <webui|mem0|qdrant|n8n|all>   backup AND verify; non-zero exit means do not change anything
+#   aetulla owui bootstrap                       first admin + narrow API key (never overwrites; used by setup.sh)
+#   aetulla owui apply [--dry-run] [--only ...]  apply config/openwebui/*.json through Open WebUI's admin API
 # Env: AETULLA_BACKUP_DIR (default ~/.aetulla/backups)  AETULLA_BACKUP_KEEP (default 3)
 #      HEALTH_FORCE_FAIL=svc[,svc]  (testing the rollback path)
 set -o pipefail
@@ -21,6 +24,8 @@ case "${1:-}" in
     rollback) shift; cmd_rollback "$@" ;;
     status)   cmd_status ;;
     up)       cmd_up ;;
+    backup)   shift; cmd_backup "$@" ;;
+    owui)     shift; exec python3 -I "$AET_ROOT/lib/owui.py" "$@" ;;
     lock)     shift; cmd_lock "$@" ;;
-    *)        sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *)        sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
