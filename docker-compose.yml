@@ -21,7 +21,7 @@ x-playwright-version: &playwright_version "${PLAYWRIGHT_VERSION:-1.60.0}"
 services:
 
   n8n:
-    image: n8nio/n8n:${N8N_VERSION:-2.48.7}
+    image: n8nio/n8n:${N8N_VERSION:-2.49.8}
     container_name: ${AETULLA_CTR_PREFIX:-}n8n
     restart: unless-stopped
     ports:
@@ -79,7 +79,7 @@ services:
   # Start by name only:  docker compose up -d --no-deps litellm
   # ─────────────────────────────────────────────────────────────
   litellm:
-    image: ghcr.io/berriai/litellm:v${LITELLM_VERSION:-1.110.2}@${LITELLM_DIGEST:-sha256:ef798594ca3db8d81bad2e1439f536f49b71fe095ee9f20416f5e149b4e22035}
+    image: ghcr.io/berriai/litellm:v${LITELLM_VERSION:-1.111.1}@${LITELLM_DIGEST:-sha256:83ead050a8e93842f3468a6cad3c43a0abb267915cdc84a0db8354cfd42dfd7c}
     container_name: ${AETULLA_CTR_PREFIX:-}litellm
     restart: unless-stopped
     command: ["--config", "/app/config/config.yaml", "--port", "4000"]
@@ -160,7 +160,7 @@ services:
       dockerfile: Dockerfile
       args:
         PLAYWRIGHT_VERSION: *playwright_version
-        PY_BASE_DIGEST: ${PY_BASE_DIGEST:-sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b}
+        PY_BASE_DIGEST: ${PY_BASE_DIGEST:-sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}
     container_name: ${AETULLA_CTR_PREFIX:-}web-extractor
     restart: unless-stopped
     environment:
@@ -244,7 +244,7 @@ services:
       start_period: 30s
 
   open-webui:
-    image: ghcr.io/open-webui/open-webui:v${OPENWEBUI_VERSION:-0.13.4}
+    image: ghcr.io/open-webui/open-webui:v${OPENWEBUI_VERSION:-0.13.5}
     container_name: ${AETULLA_CTR_PREFIX:-}open-webui
     restart: unless-stopped
     ports:
@@ -337,7 +337,7 @@ services:
       context: ./tts
       dockerfile: Dockerfile
       args:
-        PY_BASE_DIGEST: ${PY_BASE_DIGEST:-sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b}
+        PY_BASE_DIGEST: ${PY_BASE_DIGEST:-sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}
     image: ${AETULLA_CTR_PREFIX:-}aetulla-tts:local
     container_name: ${AETULLA_CTR_PREFIX:-}tts
     profiles: ["voice"]
