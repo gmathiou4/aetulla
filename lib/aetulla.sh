@@ -640,7 +640,7 @@ hc_chat() {
     # the key goes through a curl config on a file descriptor: never on a command line, never in a log
     curl -sS -m "${AETULLA_CHAT_TIMEOUT:-300}" -K <(printf 'header = "Authorization: Bearer %s"\n' "$key") \
         -H 'Content-Type: application/json' -w '\n%{http_code}' \
-        -d "{\"model\":\"$model\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"$CHAT_PROBE_PROMPT\"}],\"params\":{\"max_tokens\":16}}" \
+        -d "{\"model\":\"$model\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"$CHAT_PROBE_PROMPT\"}],\"params\":{\"max_tokens\":16,\"think\":false}}" \
         "http://127.0.0.1:$port/api/chat/completions" | MODEL="$model" python3 -I -c '
 import json, os, sys
 body, _, code = sys.stdin.read().rpartition("\n")
