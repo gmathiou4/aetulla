@@ -108,7 +108,7 @@ apply_init() {
 # search; outlet() (the write path) is never called. rc 3 = nothing stored yet (cannot verify) = pass.
 hc_filter_recall() {
     docker exec -i "$(cn open-webui)" python3 - <<'PY'
-import json, sqlite3, requests
+import asyncio, inspect, json, sqlite3, requests
 db = sqlite3.connect("file:/app/backend/data/webui.db?mode=ro", uri=True)
 content, valves = db.execute("select content, valves from function where id='mem0_memory'").fetchone()
 ns = {}
@@ -128,6 +128,8 @@ if not pts:
 probe = pts[0]["payload"]["data"]
 body = {"messages": [{"role": "user", "content": probe}]}
 out = f.inlet(body, {"id": "aetulla-healthcheck"})
+if inspect.iscoroutine(out):          # async since filter 1.3.0; older versions return the dict
+    out = asyncio.run(out)
 # Version-agnostic (v1.0 injects a system message, v1.1 prefixes the last user message): the query IS a
 # stored memory, so a working recall puts its text into the prompt a SECOND time, wherever it goes.
 def text(m):

@@ -1,7 +1,7 @@
 """
 title: Mem0 Memory
 author: aetulla
-version: 1.2.2
+version: 1.3.0
 description: >
   Ambient long-term memory via local OpenMemory + Qdrant + Ollama.
   inlet  = semantic recall (Ollama embed -> Qdrant filtered vector search -> inject).
@@ -19,11 +19,16 @@ description: >
   filter on its event loop, so the blocking write held the turn and froze the server.
   Failed writes are logged as `AETULLA-MEM store failed: ...` (never the memory text).
   1.2.1: neutral defaults (user, collection, compose service URLs); real values come from the valves.
+  1.3.0: status lines in the chat: how many memories were recalled and how long that took,
+  then the total time of the reply. Counts and seconds only, never memory text. Valve
+  SHOW_TIMING (default on). inlet/outlet are async because the event emitter is. A broken
+  recall shows as `memory unavailable` (not `no memories`) and logs an AETULLA-MEM line.
 requirements: requests
 """
 
 import re
 import requests
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -61,6 +66,17 @@ _RECALL_BLOCK = re.compile(
 
 # One worker: writes stay in order and never run on Open WebUI's event loop.
 _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aetulla-mem")
+
+
+# (chat_id, message_id) -> (inlet start, recall seconds), from inlet to outlet. In memory only, and bounded:
+# a stopped or failed reply never reaches the outlet.
+_TIMERS: dict = {}
+_MAX_TIMERS = 200
+
+
+def _timer_key(metadata: Optional[dict]):
+    chat, message = (metadata or {}).get("chat_id"), (metadata or {}).get("message_id")
+    return (chat, message) if chat and message else None
 
 
 class Filter:
@@ -121,11 +137,22 @@ class Filter:
         debug: bool = Field(
             default=False, description="Print to Open WebUI server logs."
         )
+        SHOW_TIMING: bool = Field(
+            default=True,
+            description="Show recall count/time before the reply and total time after it.",
+        )
 
     def __init__(self):
         self.valves = self.Valves()
+        # set by the last _recall. Safe to share: nothing awaits between the call and the read.
+        self._recall_failed = False
 
     # ---------- helpers ----------
+    def _recall_error(self, step: str, why):
+        """Remember that recall broke and say so in the server log (never memory or query text)."""
+        self._recall_failed = True
+        print(f"AETULLA-MEM recall failed: {step}: {str(why)[:200]}", flush=True)
+
     def _log(self, *a):
         if self.valves.debug:
             print("[mem0]", *a)
@@ -140,13 +167,16 @@ class Filter:
             )
             r.raise_for_status()
             vec = r.json().get("embedding")
+            if not vec:
+                self._recall_error("embed", "no vector in the answer")
             return vec if vec else None
         except Exception as e:
-            self._log("embed failed:", e)
+            self._recall_error("embed", f"{type(e).__name__}: {e}")
             return None
 
     def _recall(self, query: str) -> list:
         """Embed -> Qdrant filtered vector search. Returns list of memory strings."""
+        self._recall_failed = False
         vec = self._embed(query)
         if not vec:
             return []
@@ -172,7 +202,7 @@ class Filter:
             hits = self._only_active(hits)
             return [h["payload"]["data"] for h in hits]
         except Exception as e:
-            self._log("recall failed:", e)
+            self._recall_error("search", f"{type(e).__name__}: {e}")
             return []
 
     def _only_active(self, hits: list) -> list:
@@ -190,8 +220,10 @@ class Filter:
                     kept.append(h)
                 else:
                     self._log("dropped non-active/unknown memory", h["id"], r.status_code)
+                    if r.status_code not in (200, 404):
+                        self._recall_error("state check", f"HTTP {r.status_code}")
             except Exception as e:
-                self._log("state check failed, dropping all recalled memories:", e)
+                self._recall_error("state check", f"{type(e).__name__}: {e}")
                 return []
         return kept
 
@@ -214,9 +246,25 @@ class Filter:
         except Exception as e:
             print(f"AETULLA-MEM store failed: {type(e).__name__}: {str(e)[:200]}", flush=True)
 
+    async def _status(self, emitter, text: str):
+        """One status line under the message. Never breaks the chat."""
+        if emitter is None:
+            return
+        try:
+            await emitter({"type": "status", "data": {"description": text, "done": True}})
+        except Exception as e:
+            self._log("status failed:", e)
+
     # ---------- Open WebUI hooks ----------
-    def inlet(self, body: dict, __user__: Optional[dict] = None) -> dict:
+    async def inlet(
+        self,
+        body: dict,
+        __user__: Optional[dict] = None,
+        __metadata__: Optional[dict] = None,
+        __event_emitter__=None,
+    ) -> dict:
         """Prefix the LAST user message with recalled memories (survives prompt truncation)."""
+        started = time.monotonic()
         try:
             messages = body.get("messages", [])
             last_idx = next(
@@ -234,7 +282,19 @@ class Filter:
             if not query.strip():
                 return body
 
+            recall_started = time.monotonic()
             memories = self._recall(query)
+            if self.valves.SHOW_TIMING:
+                seconds = time.monotonic() - recall_started
+                key = _timer_key(__metadata__)
+                if key:
+                    while len(_TIMERS) >= _MAX_TIMERS:
+                        _TIMERS.pop(next(iter(_TIMERS)))
+                    _TIMERS[key] = (started, seconds)
+                n = len(memories)
+                found = f"{n} {'memory' if n == 1 else 'memories'} recalled" if n else "no memories"
+                line = "⚠ memory unavailable" if self._recall_failed and not n else f"🧠 {found}"
+                await self._status(__event_emitter__, f"{line} · {seconds:.1f} s")
             if not memories:
                 return body
 
@@ -263,8 +323,18 @@ class Filter:
             self._log("inlet error:", e)
         return body
 
-    def outlet(self, body: dict, __user__: Optional[dict] = None) -> dict:
-        """After the assistant replies, store the user+assistant exchange (inferred)."""
+    async def outlet(
+        self,
+        body: dict,
+        __user__: Optional[dict] = None,
+        __metadata__: Optional[dict] = None,
+        __event_emitter__=None,
+    ) -> dict:
+        """After the assistant replies: report the total time, then queue the exchange for storing."""
+        timer = _TIMERS.pop(_timer_key(__metadata__), None)
+        if timer and self.valves.SHOW_TIMING:
+            total = time.monotonic() - timer[0]
+            await self._status(__event_emitter__, f"✓ {total:.1f} s total (recall {timer[1]:.1f} s)")
         if not self.valves.store_enabled:
             return body
         try:
