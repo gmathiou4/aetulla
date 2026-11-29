@@ -81,6 +81,17 @@ def expand(value, env):
     return re.sub(r"\$\{([A-Za-z_]\w*)(:-([^}]*))?\}", sub, value)
 
 
+# Valves that decide WHICH memory is read and written: apply never silently moves an install to another store.
+IDENTITY_VALVES = ("user_id", "collection")
+
+
+def settings_env(root, state):
+    """.env, overridden by the personal overlay ~/.aetulla/overlay.env (process environment wins over both)."""
+    env = dotenv(os.path.join(root, ".env"))
+    env.update(dotenv(os.path.join(state, "overlay.env")))
+    return env
+
+
 def load_config(root, env, name):
     with open(os.path.join(root, "config/openwebui", name)) as f:
         raw = json.load(f)
@@ -200,10 +211,35 @@ def plan_settings(api, label, get_path, post_path, fields, want, skip=()):
     return [Change(text, run, check)]
 
 
-def plan_functions(api, root, spec):
+def plan_valves(api, env, fid, spec):
+    path = f"/api/v1/functions/id/{urllib.parse.quote(fid)}/valves"
+    live = api("GET", path) or {}
+    want = {k: expand(v, env) for k, v in spec.items()}
+    moved = [f"{k}: live {live[k]!r}, config {want[k]!r}" for k in IDENTITY_VALVES
+             if k in want and live.get(k) and live[k] != want[k]]
+    if moved:
+        raise OwuiError(f"function {fid} would switch to another memory store ({'; '.join(moved)}). Nothing was changed. "
+                        "Put MEM0_USER_ID / QDRANT_COLLECTION matching your data in ~/.aetulla/overlay.env or .env.")
+    changed = {k: v for k, v in want.items() if live.get(k) != v}
+    if not changed:
+        return []
+    merged = {**live, **want}
+
+    def run():
+        api("POST", path + "/update", merged)
+
+    def check():
+        after = api("GET", path) or {}
+        return None if all(after.get(k) == v for k, v in merged.items()) else f"function {fid}: valves not as intended"
+
+    return [Change([f"function {fid} valve {k}: {live.get(k)!r} -> {v!r}" for k, v in changed.items()], run, check)]
+
+
+def plan_functions(api, root, env, spec):
     changes = []
-    for fid, rel in spec.items():
-        with open(os.path.join(root, rel)) as f:
+    for fid, entry in spec.items():
+        changes += plan_valves(api, env, fid, entry.get("valves", {}))     # valves first, then the code
+        with open(os.path.join(root, entry["file"])) as f:
             content = f.read()
         path = f"/api/v1/functions/id/{urllib.parse.quote(fid)}"
         live = api("GET", path)
@@ -221,7 +257,8 @@ def plan_functions(api, root, spec):
                 return f"function {fid}: content or active state is not as intended"
             return None
 
-        changes.append(Change([f"function {fid}: version {version(live['content'])} -> {version(content)}"], run, check))
+        changes.append(Change([f"function {fid}: code {version(live['content'])} -> {version(content)}"
+                               + ("" if version(live["content"]) != version(content) else " (content differs)")], run, check))
     return changes
 
 
@@ -284,7 +321,8 @@ def build_plan(api, root, env, only):
     if "tasks" in only and tasks:
         plan += plan_settings(api, "tasks", "/api/v1/tasks/config", "/api/v1/tasks/config/update", TASK_FIELDS, tasks)
     if "functions" in only:
-        plan += plan_functions(api, root, load_config(root, env, "functions.json"))
+        with open(os.path.join(root, "config/openwebui/functions.json")) as f:
+            plan += plan_functions(api, root, env, json.load(f))
     if "models" in only:
         with open(os.path.join(root, "config/openwebui/models.json")) as f:
             spec = json.load(f)
@@ -376,9 +414,9 @@ def main(argv):
     usage = "usage: aetulla owui apply [--dry-run] [--only auth,tasks,functions,models] | aetulla owui bootstrap"
     if argv == ["bootstrap"]:
         try:
-            env = dotenv(os.path.join(ROOT, ".env"))
-            desired_settings(ROOT, env)
             state = os.environ.get("AETULLA_HOME") or os.path.expanduser("~/.aetulla")
+            env = settings_env(ROOT, state)
+            desired_settings(ROOT, env)
             return bootstrap(Client(base_url(env)), ROOT, env, state, lambda: backup_webui(ROOT))
         except OwuiError as e:
             print(f"✗ {e}", file=sys.stderr)
@@ -397,8 +435,8 @@ def main(argv):
             print(usage, file=sys.stderr)
             return 2
     try:
-        env = dotenv(os.path.join(ROOT, ".env"))
         state = os.environ.get("AETULLA_HOME") or os.path.expanduser("~/.aetulla")
+        env = settings_env(ROOT, state)
         desired_settings(ROOT, env)                             # fail on bad config before signing in
         client = Client(base_url(env))
         email, password = read_admin(os.path.join(state, "owui-admin"))

@@ -24,7 +24,11 @@ env_get() { # env_get FILE KEY [DEFAULT]
 AET_ROOT="${AET_ROOT:?AET_ROOT must be set by bin/aetulla}"
 AET_COMPOSE="$AET_ROOT/docker-compose.yml"
 AET_OVERRIDES=()         # compose override files, set during rollback (pins the previous images)
-AET_PROJECT="${COMPOSE_PROJECT_NAME:-$(basename "$AET_ROOT" | tr '[:upper:]' '[:lower:]')}"
+AET_PROJECT="${COMPOSE_PROJECT_NAME:-$(env_get "$AET_ROOT/.env" COMPOSE_PROJECT_NAME "$(basename "$AET_ROOT" | tr '[:upper:]' '[:lower:]')")}"
+# Container names = prefix + service name. Callers pass SERVICE names; cn() turns them into container names.
+AET_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(env_get "$AET_ROOT/.env" AETULLA_CTR_PREFIX)}"
+cn() { echo "${AET_CTR_PREFIX}$1"; }
+cns() { local s; for s in "$@"; do cn "$s"; done; }
 # Settings: process env wins, then .env, then the default.
 AET_BACKUP_ROOT="${AETULLA_BACKUP_DIR:-$(env_get "$AET_ROOT/.env" AETULLA_BACKUP_DIR "$HOME/.aetulla/backups")}"
 AET_BACKUP_ROOT="${AET_BACKUP_ROOT/#\~/$HOME}"
@@ -69,7 +73,7 @@ vol() { echo "${AET_PROJECT}_$1"; }
 # URL for host-side calls to Ollama (containers use host.docker.internal; the host cannot resolve it).
 ollama_url() { env_get "$AET_ROOT/.env" OLLAMA_BASE_URL "http://127.0.0.1:11434" | sed 's/host\.docker\.internal/127.0.0.1/'; }
 net_ok() { curl -fsS -m 5 -o /dev/null "${AETULLA_CHECK_URL:-https://github.com}" 2>/dev/null; }
-is_running() { [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == "true" ]]; }
+is_running() { [[ "$(docker inspect -f '{{.State.Running}}' "$(cn "$1")" 2>/dev/null)" == "true" ]]; }
 fmt_size() { du -sh "$1" 2>/dev/null | cut -f1; }
 latest_backup() { find "$AET_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '2*' 2>/dev/null | sort | tail -1; }
 
@@ -79,14 +83,14 @@ cfg_json() { dc --profile voice config --format json 2>/dev/null; }   # --profil
 compose_image() { # compose_image SERVICE -> image reference the tree wants
     cfg_json | S="$1" python3 -I -c 'import json,os,sys;print(json.load(sys.stdin)["services"][os.environ["S"]].get("image",""))'
 }
-ctr_image() { docker inspect -f '{{.Config.Image}}' "$1" 2>/dev/null; }
+ctr_image() { docker inspect -f '{{.Config.Image}}' "$(cn "$1")" 2>/dev/null; }
 tag_of() { local i=${1%%@*}; echo "${i##*:}" | sed -e 's/^v//' -e 's/-noble$//'; }   # tag@sha256:... -> the tag
 img_digest() { case $1 in *@sha256:*) echo "sha256:${1##*@sha256:}" ;; esac; }          # the pinned digest of an image reference, if any
-optional_running() { docker inspect "$1" >/dev/null 2>&1 && is_running "$1"; }          # an OPTIONAL service that exists AND runs
+optional_running() { docker inspect "$(cn "$1")" >/dev/null 2>&1 && is_running "$1"; }          # an OPTIONAL service that exists AND runs
 # Name of the locally built image of a service (explicit `image:`, else compose's <project>-<service>).
 local_image_name() { local i; i=$(compose_image "$1"); echo "${i:-${AET_PROJECT}-$1}"; }
 # PLAYWRIGHT_VERSION baked into a container's image (Dockerfile ENV); empty if unknown.
-ctr_pw_version() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null | sed -n 's/^PLAYWRIGHT_VERSION=//p'; }
+ctr_pw_version() { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$(cn "$1")" 2>/dev/null | sed -n 's/^PLAYWRIGHT_VERSION=//p'; }
 
 # Playwright server and web-extractor client are built from the same build arg (reads compose JSON
 # on stdin). Prints: server-arg client-arg. Fails if either is missing or the server still uses npx.
@@ -287,7 +291,7 @@ backup_create() { # sets BK; writes meta.env, manifest.json, DB copies, files tg
     local s id
     for s in "${LOCAL_BUILDS[@]}"; do
         [[ "$(ctr_image "$s")" == "$(local_image_name "$s")" ]] || continue   # legacy registry image: handled by the override
-        id=$(docker inspect -f '{{.Image}}' "$s" 2>/dev/null) || continue
+        id=$(docker inspect -f '{{.Image}}' "$(cn "$s")" 2>/dev/null) || continue
         docker tag "$id" "aetulla-rollback/$s:$(basename "$BK")" && echo "$s=$id" >> "$BK/local-images.env"
     done
     # retention: newest N survive (portable: no GNU head -n -N)
@@ -509,16 +513,16 @@ wait_for() { # wait_for NAME TIMEOUT_S CMD...   -> prints one result line, recor
 }
 http200() { curl -fsS -m 5 -o /dev/null "$1"; }
 hc_openwebui() { curl -fsS -m 5 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" OPEN_WEBUI_PORT 3000)/health" | grep -q '"status":true'; }
-hc_extractor() { docker exec web-extractor python3 -c 'import json,urllib.request,sys;sys.exit(0 if json.load(urllib.request.urlopen("http://localhost:8000/health",timeout=3)).get("browser_connected") else 1)'; }
+hc_extractor() { docker exec "$(cn web-extractor)" python3 -c 'import json,urllib.request,sys;sys.exit(0 if json.load(urllib.request.urlopen("http://localhost:8000/health",timeout=3)).get("browser_connected") else 1)'; }
 hc_playwright() { # server version == client version AND a real browser connect from web-extractor
     local client server
-    client=$(docker exec web-extractor python3 -c 'import importlib.metadata as m;print(m.version("playwright"))' 2>/dev/null)
-    server=$(docker exec playwright playwright --version 2>&1 | sed -n 's/^Version \([0-9][0-9.]*\)$/\1/p')   # `Version 1.60.0`; error text must not match
+    client=$(docker exec "$(cn web-extractor)" python3 -c 'import importlib.metadata as m;print(m.version("playwright"))' 2>/dev/null)
+    server=$(docker exec "$(cn playwright)" playwright --version 2>&1 | sed -n 's/^Version \([0-9][0-9.]*\)$/\1/p')   # `Version 1.60.0`; error text must not match
     # Legacy image (pre local build) has no global CLI: its version is in the `npx playwright@X` process.
-    [[ -n "$server" ]] || server=$(docker exec playwright sh -c 'cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\0" " "' 2>/dev/null \
+    [[ -n "$server" ]] || server=$(docker exec "$(cn playwright)" sh -c 'cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\0" " "' 2>/dev/null \
         | grep -o 'playwright@[0-9][0-9.]*' | head -1 | cut -d@ -f2)
     [[ -n "$client" && "$client" == "$server" ]] || return 1
-    docker exec web-extractor python3 -c '
+    docker exec "$(cn web-extractor)" python3 -c '
 import asyncio
 from playwright.async_api import async_playwright
 async def main():
@@ -528,7 +532,7 @@ async def main():
 asyncio.run(main())'
 }
 hc_filter() { # Mem0 Filter row still active in webui.db (read-only open)
-    docker exec open-webui python3 -c 'import sqlite3,sys;r=sqlite3.connect("file:/app/backend/data/webui.db?mode=ro",uri=True).execute("select is_active from function where id=?",("mem0_memory",)).fetchone();sys.exit(0 if r and r[0]==1 else 1)'
+    docker exec "$(cn open-webui)" python3 -c 'import sqlite3,sys;r=sqlite3.connect("file:/app/backend/data/webui.db?mode=ro",uri=True).execute("select is_active from function where id=?",("mem0_memory",)).fetchone();sys.exit(0 if r and r[0]==1 else 1)'
 }
 hc_recall() { # embed fixed string -> Qdrant points/search -> HTTP 200 and 768-dim vector
     local o coll q
@@ -576,7 +580,7 @@ health_all() { # sets FAILED
 hc_model_ids() {
     local tags
     tags=$(curl -fsS -m 10 "$(ollama_url)/api/tags" | python3 -I -c 'import sys,json;print(" ".join(m["name"] for m in json.load(sys.stdin)["models"]))') || return 1
-    docker exec -e TAGS="$tags" open-webui python3 -c '
+    docker exec -e TAGS="$tags" "$(cn open-webui)" python3 -c '
 import os, sqlite3
 tags = set(os.environ["TAGS"].split())
 db = sqlite3.connect("file:/app/backend/data/webui.db?mode=ro", uri=True)
@@ -592,7 +596,7 @@ chat_key_file() { echo "${AETULLA_OWUI_KEY_FILE:-$AET_STATE/owui-api-key}"; }
 # already resident: the chat model's base AND the embedder the memory filter calls on each chat.
 chat_model() { env_get "$AET_ROOT/.env" AETULLA_CHAT_MODEL qwen-25-memory; }
 chat_base_model() { # the Ollama model behind the chat model (the id itself when it has no base)
-    docker exec -e M="$(chat_model)" open-webui python3 -c '
+    docker exec -e M="$(chat_model)" "$(cn open-webui)" python3 -c '
 import os, sqlite3
 m = os.environ["M"]
 r = sqlite3.connect("file:/app/backend/data/webui.db?mode=ro", uri=True).execute("select base_model_id from model where id=?", (m,)).fetchone()
@@ -674,7 +678,7 @@ update_notes() {
 n8n_recover() {
     local old ts helper; ts=$(date +%Y%m%d-%H%M%S); old="$(vol n8n_data)_old_$ts"; helper=$(helper_image)
     warn "n8n unhealthy after upgrade — trying a fresh n8n_data (old data kept in volume $old)"
-    docker stop n8n >/dev/null 2>&1
+    docker stop "$(cn n8n)" >/dev/null 2>&1
     docker volume create "$old" >/dev/null &&
     docker run --rm --network none --user 0 --entrypoint sh -v "$(vol n8n_data):/from:ro" -v "$old:/to" "$helper" -c 'cp -a /from/. /to/' &&
     docker run --rm --network none --user 0 --entrypoint sh -v "$(vol n8n_data):/v" "$helper" -c 'find /v -mindepth 1 -delete' || return 1
@@ -691,7 +695,7 @@ do_rollback() { # do_rollback BK [full]
     local bk=$1 full=${2:-} pw legacy
     local HEALTH_FORCE_FAIL=          # a forced failure must not poison the rollback's own checks
     echo; warn "ROLLBACK from $bk"
-    docker stop "${CORE_SERVICES[@]}" >/dev/null 2>&1
+    docker stop $(cns "${CORE_SERVICES[@]}") >/dev/null 2>&1
     restore_data "$bk" || { bad "data restore FAILED — stack left stopped. Backup: $bk"; return 1; }
     if [[ -n "$full" || "$(env_get "$bk/meta.env" PREV_QDRANT_IMAGE)" != "$(compose_image mem0_store)" ]]; then
         restore_qdrant "$bk" && info "qdrant restored"
@@ -854,7 +858,7 @@ cmd_status() {
         printf '  %-18s %-8s %s\n' "$c" "$run" "$shown$([[ -n "$want" && "$have" != "$want" && "$c" != playwright ]] && echo "  (pinned $(tag_of "$want"))")"
     done
     for c in "${OPTIONAL_SERVICES[@]}"; do   # optional: shown only when installed, never part of the health verdict
-        docker inspect "$c" >/dev/null 2>&1 || continue
+        docker inspect "$(cn "$c")" >/dev/null 2>&1 || continue
         printf '  %-18s %-8s %s\n' "$c" "$(is_running "$c" && echo running || echo stopped)" "$(tag_of "$(ctr_image "$c")") (optional)"
     done
     for c in "${CORE_SERVICES[@]}"; do

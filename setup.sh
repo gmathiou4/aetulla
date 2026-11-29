@@ -42,7 +42,35 @@ else
     PULL_OPT_REPLY=""
 fi
 
-MEM0_USER_ID="${MEM0_USER_ID:-default_user}"
+# Identity of this instance. A re-run keeps what the existing .env had (changing it would hide the stored memories);
+# a first install derives the memory namespace from the admin that bootstrap creates, and gets its own project name.
+prev() { [[ -f .env ]] && grep -m1 -E "^$1=" .env | cut -d= -f2- || true; }
+legacy_project=$(basename "$PWD" | tr '[:upper:]' '[:lower:]')
+if [[ -f .env ]] || docker volume inspect "${legacy_project}_open-webui_data" >/dev/null 2>&1; then
+    FIRST_INSTALL=0
+else
+    FIRST_INSTALL=1
+fi
+admin_email="${AETULLA_ADMIN_EMAIL:-admin@aetulla.local}"
+derived_id=$(printf '%s' "${admin_email%%@*}" | tr -cd 'A-Za-z0-9_-')
+MEM0_USER_ID="${MEM0_USER_ID:-$(prev MEM0_USER_ID)}"
+if [[ $FIRST_INSTALL == 1 ]]; then
+    MEM0_USER_ID="${MEM0_USER_ID:-${derived_id:-default_user}}"
+    COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-aetulla}"
+    AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-${COMPOSE_PROJECT_NAME}-}"
+    QDRANT_COLLECTION="${QDRANT_COLLECTION:-openmemory_${MEM0_USER_ID}}"
+else
+    MEM0_USER_ID="${MEM0_USER_ID:-default_user}"
+    COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(prev COMPOSE_PROJECT_NAME)}"
+    AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(prev AETULLA_CTR_PREFIX)}"
+    QDRANT_COLLECTION="${QDRANT_COLLECTION:-$(prev QDRANT_COLLECTION)}"
+fi
+# Written into .env when set (process environment): lets a second instance run beside another one.
+for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT \
+         QDRANT_GRPC_PORT LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL; do
+    v="${!k:-$(prev "$k")}"
+    if [[ -n "$v" ]]; then export "AET_SET_$k=$v"; fi
+done
 TZ_VALUE="${TZ_INPUT:-$DEFAULT_TZ}"
 if [[ "$PULL_OPT_REPLY" =~ ^[Yy]$ ]]; then
     export PULL_OPTIONAL=all
@@ -92,6 +120,18 @@ for line in lines:
     if not matched:
         out.append(line)
 
+# instance settings: replace the key if the template has it, else append it
+for name, value in os.environ.items():
+    if not name.startswith("AET_SET_"):
+        continue
+    key = name[len("AET_SET_"):]
+    line = f"{key}={value}\n"
+    hits = [i for i, l in enumerate(out) if l.startswith(f"{key}=")]
+    if hits:
+        out[hits[0]] = line
+    else:
+        out.append(line)
+
 with open(".env", "w") as f:
     f.writelines(out)
 PYEOF
@@ -113,10 +153,15 @@ bash installer/pull_models.sh
 
 echo ""
 echo "=== [4/6] Bringing stack up ==="
-docker compose up -d --build
+# Named services only (never a bare `up`); the LiteLLM gateway is started only if a key was configured.
+services=(mem0_store ollama-keepalive playwright web-extractor mem0 open-webui n8n)
+if [[ -n "${LITELLM_MASTER_KEY:-}" ]]; then services+=(litellm); fi
+mkdir -p "${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}"     # else Docker creates the bind mount owned by root
+docker compose up -d --build "${services[@]}"
+CTR="${AETULLA_CTR_PREFIX:-}"
 echo "Waiting for open-webui health check..."
-for i in $(seq 1 30); do
-    status=$(docker inspect --format '{{.State.Health.Status}}' open-webui 2>/dev/null || echo "starting")
+for i in $(seq 1 150); do
+    status=$(docker inspect --format '{{.State.Health.Status}}' "${CTR}open-webui" 2>/dev/null || echo "starting")
     [[ "$status" == "healthy" ]] && break
     sleep 2
 done
@@ -164,14 +209,14 @@ fi
 # this Kit's primary target), volume data lives inside Docker Desktop's own
 # VM and is not reachable at the `docker inspect`-reported path from the
 # host; docker cp + docker exec works identically on every backend.
-docker cp installer/seed_openwebui.py open-webui:/tmp/seed_openwebui.py
-docker cp installer/fixtures open-webui:/tmp/fixtures
+docker cp installer/seed_openwebui.py "${CTR}open-webui":/tmp/seed_openwebui.py
+docker cp installer/fixtures "${CTR}open-webui":/tmp/fixtures
 # Pass the resolved config through as the seeded Filter's Valve overrides
 # (see seed_openwebui.py) — without this, the wizard's namespace question
 # and any .env customization of QDRANT_COLLECTION/EMBED_MODEL would have no
 # effect on the actual chat-time recall/store path, only on this script's
 # own self-test below.
-if docker exec open-webui python3 /tmp/seed_openwebui.py \
+if docker exec "${CTR}open-webui" python3 /tmp/seed_openwebui.py \
     --db /app/backend/data/webui.db \
     --llm-model "${LLM_MODEL:-qwen2.5:14b-instruct}" \
     --mem0-user-id "${MEM0_USER_ID}" \

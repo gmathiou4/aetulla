@@ -107,7 +107,7 @@ apply_init() {
 # the query, and require that inlet() actually injected that memory. Read-only: one embed + one Qdrant
 # search; outlet() (the write path) is never called. rc 3 = nothing stored yet (cannot verify) = pass.
 hc_filter_recall() {
-    docker exec -i open-webui python3 - <<'PY'
+    docker exec -i "$(cn open-webui)" python3 - <<'PY'
 import json, sqlite3, requests
 db = sqlite3.connect("file:/app/backend/data/webui.db?mode=ro", uri=True)
 content, valves = db.execute("select content, valves from function where id='mem0_memory'").fetchone()
@@ -195,7 +195,7 @@ pre_open_webui() {
     ok "open-webui: Playwright pin agrees"
     local img model
     img=$(compose_image open-webui)
-    model=$(docker exec open-webui python3 -c 'import sqlite3,json;c=sqlite3.connect("file:/app/backend/data/webui.db?mode=ro",uri=True);r=c.execute("select value from config where key=?",("rag.embedding_model",)).fetchone();print(json.loads(r[0]) if r else "")' 2>/dev/null)
+    model=$(docker exec "$(cn open-webui)" python3 -c 'import sqlite3,json;c=sqlite3.connect("file:/app/backend/data/webui.db?mode=ro",uri=True);r=c.execute("select value from config where key=?",("rag.embedding_model",)).fetchone();print(json.loads(r[0]) if r else "")' 2>/dev/null)
     [[ -n "$model" ]] || model=sentence-transformers/all-MiniLM-L6-v2     # Open WebUI's built-in default
     local probe='import sys;from sentence_transformers import SentenceTransformer as S;S(sys.argv[1],device="cpu")'
     if docker run --rm --user 0 -e HF_HUB_OFFLINE=1 -v "$(vol open-webui_data):/app/backend/data" "$img" python3 -c "$probe" "$model" >>"$AET_LOG" 2>&1; then
@@ -233,7 +233,7 @@ save_ctr_logs() { # save_ctr_logs SVC...
     local s f
     for s in "$@"; do
         f="${AET_LOG%.log}.$s.container.log"
-        if docker logs "$s" > "$f" 2>&1; then
+        if docker logs "$(cn "$s")" > "$f" 2>&1; then
             chmod 600 "$f"; echo "saved container log of $s: $f" >> "$AET_LOG"
             info "$s: container log saved ($(wc -l < "$f" | tr -d ' ') lines): $f"
         fi
@@ -246,7 +246,7 @@ rollback_component() { # rollback_component NAME "svc ..." "K=old ..."
     # shellcheck disable=SC2086  # $svcs is a deliberate space-separated list of service names
     save_ctr_logs $svcs
     # shellcheck disable=SC2086
-    docker stop $svcs >/dev/null 2>&1
+    docker stop $(cns $svcs) >/dev/null 2>&1
     case $name in open-webui) only=webui;; n8n) only=n8n;; mem0) only=mem0;; esac
     if [[ -n "$only" ]]; then
         RESTORE_ONLY=$only restore_data "$BK" >>"$AET_LOG" 2>&1 || { bad "$name: data restore FAILED — left stopped, backup $BK"; return 1; }
@@ -300,7 +300,7 @@ apply_component() { # apply_component NAME "svc ..." pull|build|build-only "K=ne
         # stateful services: keep the log of a SUCCESSFUL start too (it shows the migrations that ran)
         # shellcheck disable=SC2086
         case $name in open-webui|n8n|mem0) save_ctr_logs $svcs ;; esac
-        local s; for s in $svcs $extra; do lock_set "IMG_$(echo "$s" | tr 'a-z-' 'A-Z_')" "$(docker inspect -f '{{.Image}}' "$s" 2>/dev/null || docker image inspect -f '{{.Id}}' "$(local_image_name "$s")" 2>/dev/null)"; done
+        local s; for s in $svcs $extra; do lock_set "IMG_$(echo "$s" | tr 'a-z-' 'A-Z_')" "$(docker inspect -f '{{.Image}}' "$(cn "$s")" 2>/dev/null || docker image inspect -f '{{.Id}}' "$(local_image_name "$s")" 2>/dev/null)"; done
         persist_lock; AET_INFLIGHT=""; AET_HW_UNDO=""
         res_add "$name" "$old" "$new" updated ""; return 0
     fi
@@ -336,11 +336,11 @@ apply_qdrant() { # apply_qdrant "1.13.6 1.14.1 ..." OLD
     local steps=$1 prev=$2 step pre post tgz reason
     pre=$(qd_state) || { bad "qdrant: cannot read collections before upgrading — not touching it"; res_add qdrant "$prev" "?" failed "pre-state unreadable"; return 1; }
     info "qdrant pre-state: $(echo "$pre" | sed 's/ vectors=.*//' | tr '\n' ';')"
-    docker stop mem0 >/dev/null 2>&1                      # no writes while the store is migrated
+    docker stop "$(cn mem0)" >/dev/null 2>&1                      # no writes while the store is migrated
     for step in $steps; do
         pre=$(qd_state) || { bad "qdrant: state unreadable before step $step"; break; }
         tgz="qdrant_pre_${prev}.tgz"
-        docker stop mem0_store >/dev/null 2>&1
+        docker stop "$(cn mem0_store)" >/dev/null 2>&1
         qd_tar "$tgz" || { bad "qdrant: volume backup failed — not upgrading"; dc up -d --no-deps --no-build mem0_store mem0 >>"$AET_LOG" 2>&1; res_add qdrant "$prev" "$step" failed "volume backup failed"; return 1; }
         lock_set QDRANT_VERSION "$step"
         AET_INFLIGHT="qdrant $step"; hw_raise "QDRANT_VERSION=$step"
@@ -360,7 +360,7 @@ apply_qdrant() { # apply_qdrant "1.13.6 1.14.1 ..." OLD
         # failure: restore the pre-step volume + previous image, verify, stop the whole upgrade
         warn "qdrant: restoring pre-step volume and $prev"
         save_ctr_logs mem0_store
-        docker stop mem0_store >/dev/null 2>&1; qd_untar "$tgz" >>"$AET_LOG" 2>&1
+        docker stop "$(cn mem0_store)" >/dev/null 2>&1; qd_untar "$tgz" >>"$AET_LOG" 2>&1
         lock_set QDRANT_VERSION "$prev"
         dc up -d --no-deps --no-build mem0_store >>"$AET_LOG" 2>&1
         local t=0; until qd_ready; do sleep 3; t=$((t+3)); [[ $t -ge 120 ]] && break; done
@@ -376,7 +376,7 @@ apply_qdrant() { # apply_qdrant "1.13.6 1.14.1 ..." OLD
     done
     dc up -d --no-deps mem0 >>"$AET_LOG" 2>&1
     if apply_health mem0 && [[ "$prev" == "${steps##* }" ]]; then
-        lock_set IMG_QDRANT "$(docker inspect -f '{{.Image}}' mem0_store 2>/dev/null)"
+        lock_set IMG_QDRANT "$(docker inspect -f '{{.Image}}' "$(cn mem0_store)" 2>/dev/null)"
         res_add qdrant "$2" "$prev" updated "steps: ${steps// / → }"; return 0
     fi
     res_add qdrant "$2" "$prev" failed "mem0/recall unhealthy after qdrant steps (${FAILED[*]}); volume backups in $BK"; AET_APPLY_FAILED=1; return 1

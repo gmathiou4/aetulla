@@ -13,13 +13,16 @@
 
 # The one place the Playwright version is written. Server image, web-extractor client
 # and the check against Open WebUI's bundled client all read it (see playwright/).
+# Two instances on one host: AETULLA_CTR_PREFIX (set by setup.sh as "<project>-", empty on installs that predate it)
+# prefixes every container name and every locally built image; COMPOSE_PROJECT_NAME separates volumes and networks;
+# the *_PORT variables separate the host ports. Services still find each other by SERVICE name.
 x-playwright-version: &playwright_version "${PLAYWRIGHT_VERSION:-1.60.0}"
 
 services:
 
   n8n:
     image: n8nio/n8n:${N8N_VERSION:-2.48.7}
-    container_name: n8n
+    container_name: ${AETULLA_CTR_PREFIX:-}n8n
     restart: unless-stopped
     ports:
       - "${N8N_PORT:-5678}:5678"
@@ -45,7 +48,7 @@ services:
   # ─────────────────────────────────────────────────────────────
   ollama-keepalive:
     image: curlimages/curl:${CURL_VERSION:-8.23.0}
-    container_name: ollama-keepalive
+    container_name: ${AETULLA_CTR_PREFIX:-}ollama-keepalive
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -77,7 +80,7 @@ services:
   # ─────────────────────────────────────────────────────────────
   litellm:
     image: ghcr.io/berriai/litellm:v${LITELLM_VERSION:-1.110.2}@${LITELLM_DIGEST:-sha256:ef798594ca3db8d81bad2e1439f536f49b71fe095ee9f20416f5e149b4e22035}
-    container_name: litellm
+    container_name: ${AETULLA_CTR_PREFIX:-}litellm
     restart: unless-stopped
     command: ["--config", "/app/config/config.yaml", "--port", "4000"]
     ports:
@@ -144,8 +147,8 @@ services:
       dockerfile: Dockerfile
       args:
         PLAYWRIGHT_VERSION: *playwright_version
-    image: aetulla-playwright:local
-    container_name: playwright
+    image: ${AETULLA_CTR_PREFIX:-}aetulla-playwright:local
+    container_name: ${AETULLA_CTR_PREFIX:-}playwright
     restart: unless-stopped
     command: playwright run-server --port 3000 --host 0.0.0.0
     environment:
@@ -158,7 +161,7 @@ services:
       args:
         PLAYWRIGHT_VERSION: *playwright_version
         PY_BASE_DIGEST: ${PY_BASE_DIGEST:-sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b}
-    container_name: web-extractor
+    container_name: ${AETULLA_CTR_PREFIX:-}web-extractor
     restart: unless-stopped
     environment:
       - PLAYWRIGHT_WS=ws://playwright:3000/
@@ -177,7 +180,7 @@ services:
   # ─────────────────────────────────────────────────────────────
   mem0_store:
     image: qdrant/qdrant:v${QDRANT_VERSION:-1.20.2}
-    container_name: mem0_store
+    container_name: ${AETULLA_CTR_PREFIX:-}mem0_store
     restart: unless-stopped
     ports:
       - "127.0.0.1:${QDRANT_HTTP_PORT:-6333}:6333"
@@ -199,8 +202,8 @@ services:
       dockerfile: Dockerfile.mem0
       args:
         MEM0_BASE_DIGEST: ${MEM0_BASE_DIGEST:-sha256:b665d382a94fdc18c7bb84a647d4bebdc98d9e7fc1146fc5e559ca7f5f7f9211}
-    image: mem0-patched:local
-    container_name: mem0
+    image: ${AETULLA_CTR_PREFIX:-}mem0-patched:local
+    container_name: ${AETULLA_CTR_PREFIX:-}mem0
     restart: unless-stopped
     ports:
       - "127.0.0.1:${MEM0_PORT:-8765}:8765"
@@ -242,7 +245,7 @@ services:
 
   open-webui:
     image: ghcr.io/open-webui/open-webui:v${OPENWEBUI_VERSION:-0.13.4}
-    container_name: open-webui
+    container_name: ${AETULLA_CTR_PREFIX:-}open-webui
     restart: unless-stopped
     ports:
       - "${OPEN_WEBUI_PORT:-3000}:8080"
@@ -292,8 +295,8 @@ services:
       dockerfile: Dockerfile
       args:
         STT_BASE_DIGEST: ${STT_BASE_DIGEST:-sha256:e778509d37d66475120929671500377524f7278478ba08131b07ef3ffcc0dce0}
-    image: aetulla-stt:local
-    container_name: stt
+    image: ${AETULLA_CTR_PREFIX:-}aetulla-stt:local
+    container_name: ${AETULLA_CTR_PREFIX:-}stt
     profiles: ["voice"]
     restart: "no"
     ports:
@@ -335,8 +338,8 @@ services:
       dockerfile: Dockerfile
       args:
         PY_BASE_DIGEST: ${PY_BASE_DIGEST:-sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b}
-    image: aetulla-tts:local
-    container_name: tts
+    image: ${AETULLA_CTR_PREFIX:-}aetulla-tts:local
+    container_name: ${AETULLA_CTR_PREFIX:-}tts
     profiles: ["voice"]
     restart: "no"
     cpus: ${TTS_CPUS:-4}

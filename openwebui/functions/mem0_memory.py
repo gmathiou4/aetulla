@@ -1,7 +1,7 @@
 """
 title: Mem0 Memory
-author: yorgos
-version: 1.2.0
+author: aetulla
+version: 1.2.1
 description: >
   Ambient long-term memory via local OpenMemory + Qdrant + Ollama.
   inlet  = semantic recall (Ollama embed -> Qdrant filtered vector search -> inject).
@@ -18,6 +18,7 @@ description: >
   1.2.0: the outlet's memory write runs on a background thread. Open WebUI calls a sync
   filter on its event loop, so the blocking write held the turn and froze the server.
   Failed writes are logged as `AETULLA-MEM store failed: ...` (never the memory text).
+  1.2.1: neutral defaults (user, collection, compose service URLs); real values come from the valves.
 requirements: requests
 """
 
@@ -66,16 +67,16 @@ class Filter:
     class Valves(BaseModel):
         # --- identity ---
         user_id: str = Field(
-            default="yorgos",
+            default="default_user",
             description="OpenMemory user_id namespace. Single-user: leave as-is.",
         )
         # --- endpoints (Docker-network or host) ---
         openmemory_url: str = Field(
-            default="http://host.docker.internal:8765",
-            description="OpenMemory REST base. From inside Open WebUI container use host.docker.internal.",
+            default="http://mem0:8765",
+            description="OpenMemory REST base (compose service name).",
         )
         qdrant_url: str = Field(
-            default="http://host.docker.internal:6333",
+            default="http://mem0_store:6333",
             description="Qdrant REST base.",
         )
         ollama_url: str = Field(
@@ -83,7 +84,7 @@ class Filter:
             description="Ollama base for query embedding.",
         )
         collection: str = Field(
-            default="openmemory_yorgos",
+            default="openmemory_default",
             description="Qdrant collection (must match QDRANT_COLLECTION on mem0).",
         )
         embed_model: str = Field(
