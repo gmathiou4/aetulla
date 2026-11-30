@@ -1,0 +1,57 @@
+# LiteLLM gateway config. Four role aliases over the host Ollama's OpenAI-compatible endpoint.
+# Consumers: Mem0 (alias `memory`) and ask-local (all aliases). Hermes stays direct to Ollama on purpose (no gateway SPOF).
+# NOTE: `max_tokens` per alias is only a DEFAULT in LiteLLM (a larger client value wins); the cap is enforced by litellm/custom_callbacks.py (CAPS must match).
+# Each alias = one deployment with its own reasoning_effort, timeout and token cap (docs: one model_list entry per effort level).
+# drop_params stays FALSE everywhere: with true, LiteLLM silently drops an effort level it does not recognise, which would leave
+# thinking ON for `memory` (Role F: 9/15 valid JSON at ~35 s per call instead of 15/15 at ~1.2 s). Fail loudly instead.
+# No fallbacks between aliases and no retries: a retry or a fallback could load a different model and evict the one in use.
+model_list:
+  - model_name: fast            # Hermes / quick answers: qwen3.5:35b-a3b, thinking off
+    litellm_params:
+      model: openai/qwen35-a3b-64k
+      api_base: http://host.docker.internal:11434/v1
+      api_key: ollama
+      reasoning_effort: none
+      timeout: 180
+      stream_timeout: 60
+      max_tokens: 4096
+      max_retries: 0
+  - model_name: memory          # Mem0 fact extraction: same resident model, thinking off, tight caps (Mem0 asks for 2000)
+    litellm_params:
+      model: openai/qwen35-a3b-64k
+      api_base: http://host.docker.internal:11434/v1
+      api_key: ollama
+      reasoning_effort: none
+      timeout: 60
+      stream_timeout: 30
+      max_tokens: 2000
+      max_retries: 0
+  - model_name: review          # reviewer: qwen3.5 with thinking on (Role D); long thinking runs, big token cap
+    litellm_params:
+      model: openai/qwen35-a3b-64k
+      api_base: http://host.docker.internal:11434/v1
+      api_key: ollama
+      reasoning_effort: medium
+      timeout: 900
+      stream_timeout: 300
+      max_tokens: 16000
+      max_retries: 0
+  - model_name: code            # quality coder: qwen3.6:27b (52% CPU offload, ~9 tok/s) thinking off. EVICTS the fast/memory model.
+    litellm_params:
+      model: openai/qwen36-27b-32k
+      api_base: http://host.docker.internal:11434/v1
+      api_key: ollama
+      reasoning_effort: none
+      timeout: 1200
+      stream_timeout: 600
+      max_tokens: 8192
+      max_retries: 0
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY     # clients send it as a Bearer token; no DB, no UI, no spend tracking (local only)
+litellm_settings:
+  drop_params: false
+  num_retries: 0
+  telemetry: false
+  callbacks: custom_callbacks.proxy_handler_instance   # litellm/custom_callbacks.py: enforces the per-alias token cap (max_tokens below is only a default)
+router_settings:
+  num_retries: 0

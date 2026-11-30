@@ -1,0 +1,12 @@
+{
+  "default_model": "${AETULLA_CHAT_MODEL:-qwen-25-memory}",
+  "hidden": [
+    "qwen35-a3b-64k:latest",
+    "qwen36-27b-32k:latest",
+    "qwen3.5:35b-a3b",
+    "qwen3.6:27b",
+    "qwen3:8b",
+    "gemma4:latest",
+    "nomic-embed-text:latest"
+  ]
+}

@@ -6,13 +6,23 @@
 # Ollama is intentionally NOT a service here — install/run it natively on the
 # host (see README.md prerequisites) and point OLLAMA_BASE_URL at it via .env.
 #
-# Quick start: cp .env.example .env  →  edit values  →  docker compose up -d
+# Every version below is a variable whose DEFAULT is the committed tested set
+# (versions.lock; tests/ asserts the two agree). Never :latest. `bin/aetulla update`
+# passes the chosen lockfile as an extra --env-file (channel latest|locked); plain
+# `docker compose ...` still works and uses the defaults.
+
+# The one place the Playwright version is written. Server image, web-extractor client
+# and the check against Open WebUI's bundled client all read it (see playwright/).
+# Two instances on one host: AETULLA_CTR_PREFIX (set by setup.sh as "<project>-", empty on installs that predate it)
+# prefixes every container name and every locally built image; COMPOSE_PROJECT_NAME separates volumes and networks;
+# the *_PORT variables separate the host ports. Services still find each other by SERVICE name.
+x-playwright-version: &playwright_version "${PLAYWRIGHT_VERSION:-1.60.0}"
 
 services:
 
   n8n:
-    image: n8nio/n8n:1.74.0
-    container_name: n8n
+    image: n8nio/n8n:${N8N_VERSION:-2.49.8}
+    container_name: ${AETULLA_CTR_PREFIX:-}n8n
     restart: unless-stopped
     ports:
       - "${N8N_PORT:-5678}:5678"
@@ -20,12 +30,11 @@ services:
       - N8N_HOST=127.0.0.1
       - N8N_PORT=5678
       - N8N_PROTOCOL=http
-      - GENERIC_TIMEZONE=${TZ:-Europe/Prague}
-      - TZ=${TZ:-Europe/Prague}
+      - GENERIC_TIMEZONE=${TZ:-UTC}
+      - TZ=${TZ:-UTC}
       - N8N_LOG_LEVEL=info
       - N8N_DIAGNOSTICS_ENABLED=false
       - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
-      - N8N_RUNNERS_ENABLED=true
       - N8N_GIT_NODE_DISABLE_BARE_REPOS=true
     volumes:
       - n8n_data:/home/node/.n8n
@@ -38,24 +47,60 @@ services:
   # is unreachable — it just logs a WARN and retries in 20 min.
   # ─────────────────────────────────────────────────────────────
   ollama-keepalive:
-    image: curlimages/curl:8.10.1
-    container_name: ollama-keepalive
+    image: curlimages/curl:${CURL_VERSION:-8.23.0}
+    container_name: ${AETULLA_CTR_PREFIX:-}ollama-keepalive
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    volumes:
+      - ${AETULLA_LOCK_DIR:-${HOME}/.aetulla/locks}:/locks:ro   # model lock (voice / code job): no ping while it is held, or the ping would evict the job's model
     entrypoint:
       - /bin/sh
       - -c
       - |
         while true; do
-          curl -sS -X POST ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}/api/generate \
-            -H "Content-Type: application/json" \
-            -d '{"model":"${LLM_MODEL:-qwen2.5:14b-instruct}","prompt":"ok","keep_alive":"24h","stream":false}' \
-            > /dev/null \
-            && echo "$$(date -Iseconds)] warmed ${LLM_MODEL:-qwen2.5:14b-instruct}" \
-            || echo "$$(date -Iseconds)] WARN: keepalive failed";
+          if [ -e /locks/model.lock ] && [ -z "$$(find /locks/model.lock -mmin +3 2>/dev/null)" ]; then
+            echo "$$(date -Iseconds)] model lock held: ping skipped";
+          else
+            curl -sS -X POST ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}/api/generate \
+              -H "Content-Type: application/json" \
+              -d '{"model":"${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen3:8b}}","prompt":"ok","keep_alive":"24h","stream":false}' \
+              > /dev/null \
+              && echo "$$(date -Iseconds)] warmed ${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen3:8b}}" \
+              || echo "$$(date -Iseconds)] WARN: keepalive failed";
+          fi;
           sleep 1200;
         done
+
+  # ─────────────────────────────────────────────────────────────
+  # LiteLLM gateway (Layer 2): role aliases fast / review / code / memory over the HOST Ollama.
+  # Used by Mem0 (alias `memory`, thinking off) and ask-local. Hermes stays direct to Ollama (no gateway SPOF).
+  # CORE as soon as LITELLM_MASTER_KEY is set in .env (that is the opt-in; without it the service is optional and `aetulla up` leaves it alone).
+  # Start by name only:  docker compose up -d --no-deps litellm
+  # ─────────────────────────────────────────────────────────────
+  litellm:
+    image: ghcr.io/berriai/litellm:v${LITELLM_VERSION:-1.111.1}@${LITELLM_DIGEST:-sha256:83ead050a8e93842f3468a6cad3c43a0abb267915cdc84a0db8354cfd42dfd7c}
+    container_name: ${AETULLA_CTR_PREFIX:-}litellm
+    restart: unless-stopped
+    command: ["--config", "/app/config/config.yaml", "--port", "4000"]
+    ports:
+      - "127.0.0.1:${LITELLM_PORT:-4000}:4000"      # loopback only
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - LITELLM_MASTER_KEY                          # passthrough from .env; NOT `:?` (that would make every compose command fail until it is set). Unset => LiteLLM refuses to start.
+      - LITELLM_TELEMETRY=False
+      - AETULLA_LOCK_FILE=/locks/model.lock
+      - AETULLA_DEFER_MAX_S=${AETULLA_DEFER_MAX_S:-120}
+    volumes:
+      - ./litellm:/app/config:ro                    # DIRECTORY mount: single-file bind mounts are silently wiped on WSL2
+      - ${AETULLA_LOCK_DIR:-${HOME}/.aetulla/locks}:/locks:ro   # model lock: custom_callbacks.py defers GPU aliases while a voice/code job holds it
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=3).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
 
   # ─────────────────────────────────────────────────────────────
   # SearXNG is DISABLED — broken WSL2 bind-mount at the runc level
@@ -79,7 +124,7 @@ services:
   #     - ./searxng_config:/etc/searxng
   #   environment:
   #     - SEARXNG_BASE_URL=http://localhost:8888/
-  #     - TZ=${TZ:-Europe/Prague}
+  #     - TZ=${TZ:-UTC}
   #   depends_on:
   #     - searxng-redis
   #   cap_drop:
@@ -90,30 +135,39 @@ services:
   #     - SETUID
 
   # ─────────────────────────────────────────────────────────────
-  # Playwright version MUST match the playwright pin in Open WebUI's
-  # own requirements.txt (currently 1.58.0). Never bump this alone —
-  # a mismatch produces "428 Precondition Required" from Open WebUI's
-  # web-loader. Check both images' pins together before bumping either.
+  # Playwright server, built locally (playwright/Dockerfile) so its version is part
+  # of the image, not of a run command. Server, web-extractor's client and the client
+  # bundled in the Open WebUI image must be the SAME version, or the extractor fails
+  # with "428 Precondition Required". The version is x-playwright-version above;
+  # bin/aetulla checks it against the Open WebUI image before touching anything.
   # ─────────────────────────────────────────────────────────────
   playwright:
-    image: mcr.microsoft.com/playwright:v1.58.0-noble
-    container_name: playwright
+    build:
+      context: ./playwright
+      dockerfile: Dockerfile
+      args:
+        PLAYWRIGHT_VERSION: *playwright_version
+    image: ${AETULLA_CTR_PREFIX:-}aetulla-playwright:local
+    container_name: ${AETULLA_CTR_PREFIX:-}playwright
     restart: unless-stopped
-    command: /bin/sh -c "npx -y playwright@1.58.0 run-server --port 3000 --host 0.0.0.0"
+    command: playwright run-server --port 3000 --host 0.0.0.0
     environment:
-      - TZ=${TZ:-Europe/Prague}
+      - TZ=${TZ:-UTC}
 
   web-extractor:
     build:
       context: ./web-extractor
       dockerfile: Dockerfile
-    container_name: web-extractor
+      args:
+        PLAYWRIGHT_VERSION: *playwright_version
+        PY_BASE_DIGEST: ${PY_BASE_DIGEST:-sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}
+    container_name: ${AETULLA_CTR_PREFIX:-}web-extractor
     restart: unless-stopped
     environment:
       - PLAYWRIGHT_WS=ws://playwright:3000/
       - PAGE_TIMEOUT_MS=30000
       - CONCURRENCY=3
-      - TZ=${TZ:-Europe/Prague}
+      - TZ=${TZ:-UTC}
     depends_on:
       - playwright
 
@@ -125,8 +179,8 @@ services:
   # update QDRANT_HOST).
   # ─────────────────────────────────────────────────────────────
   mem0_store:
-    image: qdrant/qdrant:v1.12.4
-    container_name: mem0_store
+    image: qdrant/qdrant:v${QDRANT_VERSION:-1.20.2}
+    container_name: ${AETULLA_CTR_PREFIX:-}mem0_store
     restart: unless-stopped
     ports:
       - "127.0.0.1:${QDRANT_HTTP_PORT:-6333}:6333"
@@ -134,7 +188,7 @@ services:
     volumes:
       - qdrant_data:/qdrant/storage
     environment:
-      - TZ=${TZ:-Europe/Prague}
+      - TZ=${TZ:-UTC}
 
   # ─────────────────────────────────────────────────────────────
   # Mem0 / OpenMemory — three patched files baked into the image
@@ -146,8 +200,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.mem0
-    image: mem0-patched:local
-    container_name: mem0
+      args:
+        MEM0_BASE_DIGEST: ${MEM0_BASE_DIGEST:-sha256:b665d382a94fdc18c7bb84a647d4bebdc98d9e7fc1146fc5e559ca7f5f7f9211}
+    image: ${AETULLA_CTR_PREFIX:-}mem0-patched:local
+    container_name: ${AETULLA_CTR_PREFIX:-}mem0
     restart: unless-stopped
     ports:
       - "127.0.0.1:${MEM0_PORT:-8765}:8765"
@@ -156,7 +212,12 @@ services:
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-ollama-dummy}   # insurance for the OpenAI SDK client init; unused for actual auth, Ollama needs no key
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      - LLM_MODEL=${LLM_MODEL:-qwen2.5:14b-instruct}
+      # LLM_MODEL is the CHAT model id (Open WebUI seed, keepalive fallback): Mem0 gets its own MEM0_LLM_MODEL (an alias like `memory` when LLM_PROVIDER=openai goes through the gateway)
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - LLM_BASE_URL=${LLM_BASE_URL:-http://litellm:4000/v1}
+      - LLM_API_KEY=${LITELLM_MASTER_KEY:-}                # same secret as the gateway's master key: never copied into the Mem0 DB (config stores `env:LLM_API_KEY`)
+      - LLM_MODEL=${MEM0_LLM_MODEL:-${LLM_MODEL:-qwen3:8b}}
+      - MEM0_EXTRACTION_RULES=${MEM0_EXTRACTION_RULES:-}   # empty = built-in negation rule; `none` = default Mem0 prompt only
       - EMBED_MODEL=${EMBED_MODEL:-nomic-embed-text}
       - EMBED_DIMS=${EMBED_DIMS:-768}
       - QDRANT_HOST=mem0_store
@@ -168,7 +229,7 @@ services:
       # single-file bind mount.
       - DATABASE_URL=sqlite:////data/openmemory.db
       - USER=${MEM0_USER_ID:-default_user}
-      - TZ=${TZ:-Europe/Prague}
+      - TZ=${TZ:-UTC}
     volumes:
       - mem0_data:/data
     depends_on:
@@ -183,8 +244,8 @@ services:
       start_period: 30s
 
   open-webui:
-    image: ghcr.io/open-webui/open-webui:v0.9.6
-    container_name: open-webui
+    image: ghcr.io/open-webui/open-webui:v${OPENWEBUI_VERSION:-0.13.5}
+    container_name: ${AETULLA_CTR_PREFIX:-}open-webui
     restart: unless-stopped
     ports:
       - "${OPEN_WEBUI_PORT:-3000}:8080"
@@ -198,13 +259,17 @@ services:
       # (e.g. shared across a redeploy that wipes open-webui_data).
       - WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY:-}
       - DEFAULT_LOCALE=${DEFAULT_LOCALE:-en}
-      - TZ=${TZ:-Europe/Prague}
+      - TZ=${TZ:-UTC}
       - ENABLE_RAG_WEB_SEARCH=true
       - RAG_WEB_SEARCH_ENGINE=${RAG_WEB_SEARCH_ENGINE:-duckduckgo}
       - RAG_WEB_SEARCH_RESULT_COUNT=5
       - RAG_WEB_SEARCH_CONCURRENT_REQUESTS=3
       - MEM0_BASE_URL=http://mem0:8765
       - MEM0_USER_ID=${MEM0_USER_ID:-default_user}
+      # Skip the startup call to huggingface.co (embedding model revision
+      # check). Default 0 so a FRESH install can still download all-MiniLM-L6-v2
+      # on first boot; set HF_HUB_OFFLINE=1 in .env once the model is cached.
+      - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-0}
     volumes:
       - open-webui_data:/app/backend/data
     extra_hosts:
@@ -215,8 +280,91 @@ services:
       - web-extractor
       - mem0
 
+  # ─────────────────────────────────────────────────────────────
+  # Voice loop — STT (faster-whisper large-v3-turbo on GPU).
+  # Profile "voice": never starts with the default stack. Start explicitly:
+  #   docker compose --profile voice up -d --no-deps stt
+  # VRAM: ~1.3 GB. It cannot co-reside with the pinned 14B chat model
+  # (only ~1.2 GB free while that is loaded) — unload it first.
+  # First start downloads the model into stt_hf (needs network once) and
+  # JIT-compiles sm_120 kernels into stt_cuda_cache (~15 s, once).
+  # ─────────────────────────────────────────────────────────────
+  stt:
+    build:
+      context: ./stt
+      dockerfile: Dockerfile
+      args:
+        STT_BASE_DIGEST: ${STT_BASE_DIGEST:-sha256:e778509d37d66475120929671500377524f7278478ba08131b07ef3ffcc0dce0}
+    image: ${AETULLA_CTR_PREFIX:-}aetulla-stt:local
+    container_name: ${AETULLA_CTR_PREFIX:-}stt
+    profiles: ["voice"]
+    restart: "no"
+    ports:
+      - "127.0.0.1:${STT_PORT:-8010}:8000"
+    environment:
+      - STT_MODEL=${STT_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
+      - STT_COMPUTE_TYPE=${STT_COMPUTE_TYPE:-int8_float16}
+      - STT_BEAM_SIZE=${STT_BEAM_SIZE:-1}
+      - TZ=${TZ:-UTC}
+    volumes:
+      - stt_hf:/cache/hf
+      - stt_cuda_cache:/cache/cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    # Passes only after model load + warmup (503 until then).
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 120s
+
+  # ─────────────────────────────────────────────────────────────
+  # Voice loop — TTS (Piper on CPU, one en + one el voice).
+  # Profile "voice": start explicitly, never via bare `up`:
+  #   docker compose --profile voice up -d --no-deps tts
+  # No GPU. CPU is capped two ways: `cpus` (hard, cgroup) and TTS_THREADS
+  # (ONNX intra-op threads) — keep them equal. First start downloads the two
+  # voices (~126 MB) into tts_voices, sha256-verified (needs network once).
+  # ─────────────────────────────────────────────────────────────
+  tts:
+    build:
+      context: ./tts
+      dockerfile: Dockerfile
+      args:
+        PY_BASE_DIGEST: ${PY_BASE_DIGEST:-sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}
+    image: ${AETULLA_CTR_PREFIX:-}aetulla-tts:local
+    container_name: ${AETULLA_CTR_PREFIX:-}tts
+    profiles: ["voice"]
+    restart: "no"
+    cpus: ${TTS_CPUS:-4}
+    ports:
+      - "127.0.0.1:${TTS_PORT:-8020}:8000"
+    environment:
+      - TTS_THREADS=${TTS_THREADS:-4}
+      # Voice per language; must be a name from tts/voices.json (empty = catalog default).
+      - TTS_VOICE_EN=${TTS_VOICE_EN:-}
+      - TTS_VOICE_EL=${TTS_VOICE_EL:-}
+      - TZ=${TZ:-UTC}
+    volumes:
+      - tts_voices:/voices
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=3).status == 200 else 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 60s
+
 volumes:
   n8n_data:
   open-webui_data:
   qdrant_data:
   mem0_data:
+  stt_hf:
+  stt_cuda_cache:
+  tts_voices:

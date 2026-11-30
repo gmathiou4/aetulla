@@ -6,11 +6,15 @@ Patched: originally hardcoded OpenAI's gpt-4o-mini via a bare OpenAI() client
 every inferred write (non-fatal, but noisy). This patch points the OpenAI SDK
 client at Ollama's OpenAI-compatible endpoint and reads the model from
 LLM_MODEL, matching the memory.py/config.py patches so one env var controls
-the chat model everywhere.
+the chat model everywhere. Direct Ollama calls use the native /api/chat with
+think:false (a thinking model otherwise returns no usable JSON); the gateway
+route is unchanged.
 """
 
+import json
 import logging
 import os
+import urllib.request
 from typing import List
 
 from dotenv import load_dotenv
@@ -22,11 +26,14 @@ from app.utils.prompts import MEMORY_CATEGORIZATION_PROMPT
 load_dotenv()
 
 _ollama_base_url = os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
-openai_client = OpenAI(
-    base_url=f"{_ollama_base_url.rstrip('/')}/v1",
-    api_key=os.environ.get("OPENAI_API_KEY", "ollama-dummy"),
-)
-_categorization_model = os.environ.get("LLM_MODEL", "qwen2.5:14b-instruct")
+_use_gateway = os.environ.get("LLM_PROVIDER") == "openai"
+if _use_gateway:
+    # Same route as Mem0's extraction LLM (memory.py.patched llm_section): LLM_MODEL is then a GATEWAY ALIAS ("memory"), which Ollama does not know (404 on every write).
+    _base = os.environ.get("LLM_BASE_URL") or "http://litellm:4000/v1"
+    if "openai.com" in _base or not _base.startswith("http://"):
+        raise ValueError(f"refusing LLM_BASE_URL={_base!r}: the gateway key must never leave the local network")
+    openai_client = OpenAI(base_url=_base, api_key=os.environ.get("LLM_API_KEY") or "unset")
+_categorization_model = os.environ.get("LLM_MODEL", "qwen3:8b")
 
 _JSON_INSTRUCTION = (
     "\n\nRespond with a single JSON object of the form "
@@ -47,31 +54,38 @@ def _strip_code_fence(raw: str) -> str:
     return raw.strip()
 
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=4, max=15))
-def get_categories_for_memory(memory: str) -> List[str]:
-    completion = None
-    try:
-        messages = [
-            {"role": "system", "content": MEMORY_CATEGORIZATION_PROMPT + _JSON_INSTRUCTION},
-            {"role": "user", "content": memory},
-        ]
-
+def _complete(messages) -> str:
+    """The model's raw JSON answer, from the gateway or straight from Ollama."""
+    if _use_gateway:
         completion = openai_client.chat.completions.create(
             model=_categorization_model,
             messages=messages,
             temperature=0,
             response_format={"type": "json_object"},
         )
+        return completion.choices[0].message.content
+    body = {"model": _categorization_model, "messages": messages, "stream": False, "think": False,
+            "format": "json", "options": {"temperature": 0}}
+    request = urllib.request.Request(f"{_ollama_base_url.rstrip('/')}/api/chat", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=300) as response:
+        return json.load(response)["message"]["content"]
 
-        raw = completion.choices[0].message.content
+
+@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=4, max=15))
+def get_categories_for_memory(memory: str) -> List[str]:
+    raw = None
+    try:
+        messages = [
+            {"role": "system", "content": MEMORY_CATEGORIZATION_PROMPT + _JSON_INSTRUCTION},
+            {"role": "user", "content": memory},
+        ]
+        raw = _complete(messages)
         parsed = MemoryCategories.model_validate_json(_strip_code_fence(raw))
         return [cat.strip().lower() for cat in parsed.categories]
 
     except Exception as e:
         logging.error(f"[ERROR] Failed to get categories: {e}")
-        if completion is not None:
-            try:
-                logging.debug(f"[DEBUG] Raw response: {completion.choices[0].message.content}")
-            except Exception as debug_e:
-                logging.debug(f"[DEBUG] Could not extract raw response: {debug_e}")
+        if raw is not None:
+            logging.debug(f"[DEBUG] Raw response: {raw}")
         raise

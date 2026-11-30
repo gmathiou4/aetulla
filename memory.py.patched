@@ -134,6 +134,33 @@ def reset_memory_client():
     _config_hash = None
 
 
+DEFAULT_EXTRACTION_RULE = "Preserve negations exactly; Greeklish 'den/dn' = not."
+
+
+def llm_section():
+    """The LLM block from env. LLM_PROVIDER=openai = OpenAI-compatible client pointed at the LiteLLM gateway (api_key stays an `env:` reference, never copied into the DB).
+    It can NEVER point at api.openai.com: a missing LLM_BASE_URL defaults to the internal gateway and a public OpenAI URL is refused."""
+    model = os.environ.get("LLM_MODEL", "qwen3:8b")
+    if os.environ.get("LLM_PROVIDER", "ollama") == "openai":
+        base = os.environ.get("LLM_BASE_URL") or "http://litellm:4000/v1"
+        if "openai.com" in base or not base.startswith("http://"):
+            raise ValueError(f"refusing LLM_BASE_URL={base!r}: Mem0 may only talk to the local gateway over http")
+        return {"provider": "openai", "config": {"model": model, "temperature": 0.1, "max_tokens": 2000,
+                                                  "openai_base_url": base, "api_key": "env:LLM_API_KEY"}}
+    return {"provider": "ollama", "config": {"model": model, "temperature": 0.1, "max_tokens": 2000,
+                                              "ollama_base_url": os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434")}}
+
+
+def extraction_prompt():
+    """Mem0's DEFAULT fact-extraction prompt + one rule sentence. (custom_fact_extraction_prompt REPLACES the default, so the default text is imported, not copied:
+    it keeps tracking the Mem0 version in the image.) MEM0_EXTRACTION_RULES: empty = DEFAULT_EXTRACTION_RULE, 'none' = no change to Mem0's prompt."""
+    rules = os.environ.get("MEM0_EXTRACTION_RULES", "").strip() or DEFAULT_EXTRACTION_RULE
+    if rules.lower() == "none":
+        return None
+    from mem0.configs.prompts import FACT_RETRIEVAL_PROMPT
+    return FACT_RETRIEVAL_PROMPT.strip() + "\n\n" + rules
+
+
 def get_default_memory_config():
     """Get default memory client configuration with sensible defaults.
 
@@ -152,15 +179,7 @@ def get_default_memory_config():
                 "embedding_model_dims": int(os.environ.get("EMBED_DIMS", "768")),
             }
         },
-        "llm": {
-            "provider": "ollama",                      # local, not openai
-            "config": {
-                "model": os.environ.get("LLM_MODEL", "qwen2.5:14b-instruct"),
-                "temperature": 0.1,
-                "max_tokens": 2000,
-                "ollama_base_url": os.environ.get("OLLAMA_BASE_URL", "http://host.docker.internal:11434"),
-            }
-        },
+        "llm": llm_section(),                          # ollama (default) or the local gateway; see llm_section()
         "embedder": {
             "provider": "ollama",                      # local, not openai
             "config": {
@@ -263,6 +282,10 @@ def get_memory_client(custom_instructions: str = None):
         instructions_to_use = custom_instructions or db_custom_instructions
         if instructions_to_use:
             config["custom_fact_extraction_prompt"] = instructions_to_use
+        else:
+            default_prompt = extraction_prompt()      # default prompt + the negation rule (see extraction_prompt)
+            if default_prompt:
+                config["custom_fact_extraction_prompt"] = default_prompt
 
         # ALWAYS parse environment variables in the final config
         # This ensures that even default config values like "env:OPENAI_API_KEY" get parsed

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# aetulla-lock: the model lock for voice / code jobs (contract with litellm/custom_callbacks.py and the ollama-keepalive sidecar).
+#   aetulla-lock acquire MODE        MODE = code | voice; refuses while a FRESH lock exists
+#   aetulla-lock touch               heartbeat: call at least every 30 s (a lock not touched for 180 s is stale and ignored)
+#   aetulla-lock release [--no-warm] remove the lock, THEN warm the resident model again (KEEPALIVE_MODEL, default qwen35-a3b-64k)
+#   aetulla-lock status              prints "free" or "held <mode> <age>s" (exit 1 when held)
+#   aetulla-lock run MODE -- CMD...  acquire + heartbeat + run CMD + release (trap: also on Ctrl-C/kill), exit status of CMD
+# While the lock is held: the gateway holds `fast`/`memory`/`review` calls (all aliases in voice mode) instead of loading a model, and the keepalive skips its ping.
+# Hermes (direct to Ollama) and Mem0's embedder are not covered. Releasing warms the resident model only AFTER the lock is gone.
+set -u
+DIR="${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}"; LOCK="$DIR/model.lock"; STALE_S=180
+OLLAMA="${OLLAMA_BASE_URL:-http://127.0.0.1:11434}"; WARM="${KEEPALIVE_MODEL:-qwen35-a3b-64k}"
+die() { echo "aetulla-lock: $*" >&2; exit 2; }
+age() { echo $(( $(date +%s) - $(stat -c %Y "$LOCK") )); }
+fresh() { [[ -f "$LOCK" ]] && (( $(age) <= STALE_S )); }
+acquire() {
+    case "${1:-}" in code|voice) ;; *) die "usage: acquire code|voice" ;; esac
+    mkdir -p "$DIR" || die "cannot create $DIR"
+    if fresh; then die "lock already held ($(sed -n 's/.*"mode": *"\([a-z]*\)".*/\1/p' "$LOCK"), $(age)s old)"; fi
+    printf '{"mode": "%s", "owner": "aetulla-lock", "pid": %s, "started": %s}\n' "$1" "$$" "$(date +%s)" > "$LOCK.$$" && mv -f "$LOCK.$$" "$LOCK"
+}
+warm() {   # after the lock is gone: load the resident model again (24 h, like the keepalive does)
+    curl -fsS -m 900 -X POST "$OLLAMA/api/generate" -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$WARM\",\"prompt\":\"\",\"keep_alive\":\"24h\",\"stream\":false}" >/dev/null 2>&1 \
+        && echo "aetulla-lock: warmed $WARM" || echo "aetulla-lock: WARN could not warm $WARM (the keepalive will do it)" >&2
+}
+release() { rm -f "$LOCK"; [[ "${1:-}" == "--no-warm" ]] || warm; }
+case "${1:-}" in
+    acquire) acquire "${2:-}" ;;
+    touch)   [[ -f "$LOCK" ]] && touch "$LOCK" || die "no lock to touch" ;;
+    release) release "${2:-}" ;;
+    status)  if fresh; then echo "held $(sed -n 's/.*"mode": *"\([a-z]*\)".*/\1/p' "$LOCK") $(age)s"; exit 1; else echo free; fi ;;
+    run)     mode="${2:-}"; [[ "${3:-}" == "--" ]] || die "usage: run code|voice -- CMD..."; shift 3
+             acquire "$mode" || exit 2
+             ( while sleep 30; do touch "$LOCK" 2>/dev/null || exit 0; done ) & hb=$!
+             trap 'kill "$hb" 2>/dev/null; release' EXIT
+             trap 'exit 130' INT; trap 'exit 143' TERM
+             "$@"; exit $? ;;
+    *) sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

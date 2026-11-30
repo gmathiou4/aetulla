@@ -1,8 +1,10 @@
 # ~/ai-stack/Dockerfile.mem0
-# Base pinned to the current mem0/openmemory-mcp:latest digest (resolved 2026-07-01):
-#   mem0/openmemory-mcp@sha256:b665d382a94fdc18c7bb84a647d4bebdc98d9e7fc1146fc5e559ca7f5f7f9211
+# Base is the mem0/openmemory-mcp:latest digest chosen by `aetulla update`:
+#   mem0/openmemory-mcp (digest: MEM0_BASE_DIGEST in docker-compose.yml / versions.lock)
 # Re-resolve and bump deliberately — never track :latest in a shipped Kit.
-FROM mem0/openmemory-mcp@sha256:b665d382a94fdc18c7bb84a647d4bebdc98d9e7fc1146fc5e559ca7f5f7f9211
+# MEM0_BASE_DIGEST is supplied by docker-compose.yml (build.args); no default here on purpose.
+ARG MEM0_BASE_DIGEST
+FROM mem0/openmemory-mcp@${MEM0_BASE_DIGEST}
 
 # Patch 1: vector-store dims + local-ollama mem0-client defaults, all env-overridable
 # via QDRANT_HOST/QDRANT_PORT/QDRANT_COLLECTION/EMBED_DIMS/LLM_MODEL/EMBED_MODEL/OLLAMA_BASE_URL.
@@ -16,3 +18,11 @@ COPY config.py.patched /usr/src/openmemory/app/routers/config.py
 # chat model (LLM_MODEL) via Ollama's OpenAI-compatible endpoint. Fixes the
 # 'Completions'/AttributeError noise logged on every inferred write.
 COPY categorization.py.patched /usr/src/openmemory/app/utils/categorization.py
+
+# Patch 5 (docs/UPSTREAM.md): never pull a model that is already local (offline start; derived models), and send
+# think:false on direct Ollama calls. The script aborts the build if upstream's code changed.
+COPY patch_mem0_ollama.py /tmp/patch_mem0_ollama.py
+RUN python3 /tmp/patch_mem0_ollama.py && rm /tmp/patch_mem0_ollama.py
+
+# Patch 4: DELETE /api/v1/memories/ also removes the vector (upstream only soft-deletes in SQL; the Open WebUI filter reads Qdrant directly).
+COPY memories.py.patched /usr/src/openmemory/app/routers/memories.py

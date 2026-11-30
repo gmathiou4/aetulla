@@ -3,8 +3,8 @@
 # optional models are offered but skippable.
 set -euo pipefail
 
-REQUIRED_MODELS=("qwen2.5:14b-instruct" "nomic-embed-text")
-OPTIONAL_MODELS=("qwen2.5-coder:14b" "deepseek-r1:14b")
+# chat + memory model (thinking is turned off by the kit) and the embedder
+REQUIRED_MODELS=("qwen3:8b" "nomic-embed-text")
 
 model_present() {
     # `ollama list` shows untagged pulls with an implicit ":latest" suffix
@@ -30,23 +30,6 @@ echo "=== Required models ==="
 for m in "${REQUIRED_MODELS[@]}"; do
     pull_if_missing "$m"
 done
-
-if [[ "${PULL_OPTIONAL:-ask}" == "ask" ]] && [[ -t 0 ]]; then
-    echo ""
-    echo "=== Optional models ==="
-    for m in "${OPTIONAL_MODELS[@]}"; do
-        read -r -p "Pull optional model ${m}? [y/N] " reply
-        if [[ "$reply" =~ ^[Yy]$ ]]; then
-            pull_if_missing "$m"
-        fi
-    done
-elif [[ "${PULL_OPTIONAL:-ask}" == "all" ]]; then
-    echo ""
-    echo "=== Optional models (PULL_OPTIONAL=all) ==="
-    for m in "${OPTIONAL_MODELS[@]}"; do
-        pull_if_missing "$m"
-    done
-fi
 
 echo ""
 echo "=== Verifying required models present ==="

@@ -6,7 +6,7 @@ exists yet (so the authenticated REST API isn't usable).
 
 Idempotent: safe to re-run, uses INSERT OR REPLACE keyed on id.
 
-Usage: python3 seed_openwebui.py --db /path/to/webui.db --llm-model qwen2.5:14b-instruct
+Usage: python3 seed_openwebui.py --db /path/to/webui.db --llm-model qwen3:8b
 """
 import argparse
 import json
@@ -58,7 +58,8 @@ def seed_function(con: sqlite3.Connection, fixture: dict, valves: dict):
 
 def seed_model(con: sqlite3.Connection, fixture: dict, llm_model: str):
     now = int(time.time())
-    fixture["base_model_id"] = llm_model
+    # Open WebUI matches base ids exactly at chat time: an untagged Ollama name gives "Model not found"
+    fixture["base_model_id"] = llm_model if ":" in llm_model else f"{llm_model}:latest"
     con.execute(
         """
         INSERT INTO model (id, user_id, base_model_id, name, params, meta, is_active, updated_at, created_at)
@@ -83,7 +84,7 @@ def seed_model(con: sqlite3.Connection, fixture: dict, llm_model: str):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", required=True, help="Path to webui.db")
-    parser.add_argument("--llm-model", required=True, help="Chat model id to bind (e.g. qwen2.5:14b-instruct)")
+    parser.add_argument("--llm-model", required=True, help="Chat model id to bind (e.g. qwen3:8b)")
     parser.add_argument("--mem0-user-id", default="default_user", help="OpenMemory user_id namespace (must match mem0's MEM0_USER_ID)")
     parser.add_argument("--qdrant-collection", default="openmemory_default", help="Qdrant collection (must match mem0's QDRANT_COLLECTION)")
     parser.add_argument("--embed-model", default="nomic-embed-text", help="Embedding model (must match mem0's EMBED_MODEL)")
