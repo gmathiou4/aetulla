@@ -33,7 +33,15 @@ services:
       - GENERIC_TIMEZONE=${TZ:-UTC}
       - TZ=${TZ:-UTC}
       - N8N_LOG_LEVEL=info
-      - N8N_DIAGNOSTICS_ENABLED=false
+      # Privacy (Y-94): no telemetry, no update checks, no template/banner fetches. Each flag: pinned image 2.49.8, @n8n/config.
+      - N8N_DIAGNOSTICS_ENABLED=${N8N_DIAGNOSTICS_ENABLED:-false}                              # PostHog ph.n8n.io + telemetry.n8n.io
+      - N8N_VERSION_NOTIFICATIONS_ENABLED=${N8N_VERSION_NOTIFICATIONS_ENABLED:-false}          # api.n8n.io/api/versions
+      - N8N_VERSION_NOTIFICATIONS_WHATS_NEW_ENABLED=${N8N_VERSION_NOTIFICATIONS_WHATS_NEW_ENABLED:-false}   # api.n8n.io/api/whats-new
+      - N8N_TEMPLATES_ENABLED=${N8N_TEMPLATES_ENABLED:-false}                                  # api.n8n.io/api (template library)
+      - N8N_DYNAMIC_BANNERS_ENABLED=${N8N_DYNAMIC_BANNERS_ENABLED:-false}                      # api.n8n.io/api/banners
+      - N8N_PERSONALIZATION_ENABLED=${N8N_PERSONALIZATION_ENABLED:-false}                      # UI hardening: no onboarding survey
+      - N8N_VERIFIED_PACKAGES_ENABLED=${N8N_VERIFIED_PACKAGES_ENABLED:-false}                  # no fetch of the vetted community-nodes list from api.n8n.io/api/community-nodes
+      - N8N_DISABLED_MODULES=${N8N_DISABLED_MODULES:-mcp-registry}                             # the MCP-server catalogue module fetches api.n8n.io/api/mcp-servers at every start (found with the egress check; a replaced list overrides this)
       - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
       - N8N_GIT_NODE_DISABLE_BARE_REPOS=true
     volumes:
@@ -89,7 +97,11 @@ services:
       - "host.docker.internal:host-gateway"
     environment:
       - LITELLM_MASTER_KEY                          # passthrough from .env; NOT `:?` (that would make every compose command fail until it is set). Unset => LiteLLM refuses to start.
-      - LITELLM_TELEMETRY=False
+      # Privacy (Y-94), pinned v1.111.1. The old LITELLM_TELEMETRY=False was never read in this version: the real switch is LITELLM_TELEMETRY_DISABLED.
+      - LITELLM_TELEMETRY_DISABLED=${LITELLM_TELEMETRY_DISABLED:-true}
+      - LITELLM_LOCAL_MODEL_COST_MAP=${LITELLM_LOCAL_MODEL_COST_MAP:-True}                     # no startup fetch of the price map from raw.githubusercontent.com
+      - LITELLM_LOCAL_BLOG_POSTS=${LITELLM_LOCAL_BLOG_POSTS:-True}                             # no fetch of docs.litellm.ai/blog/rss.xml
+      - LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS=${LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS:-True}     # no fetch of the beta-header map from raw.githubusercontent.com
       - AETULLA_LOCK_FILE=/locks/model.lock
       - AETULLA_DEFER_MAX_S=${AETULLA_DEFER_MAX_S:-120}
     volumes:
@@ -189,6 +201,7 @@ services:
       - qdrant_data:/qdrant/storage
     environment:
       - TZ=${TZ:-UTC}
+      - QDRANT__TELEMETRY_DISABLED=${QDRANT__TELEMETRY_DISABLED:-true}   # Privacy (Y-94): no reports to telemetry.qdrant.io
 
   # ─────────────────────────────────────────────────────────────
   # Mem0 / OpenMemory — three patched files baked into the image
@@ -230,6 +243,7 @@ services:
       - DATABASE_URL=sqlite:////data/openmemory.db
       - USER=${MEM0_USER_ID:-default_user}
       - TZ=${TZ:-UTC}
+      - MEM0_TELEMETRY=${MEM0_TELEMETRY:-False}   # Privacy (Y-94): mem0 sends PostHog events (us.i.posthog.com) unless this is False
     volumes:
       - mem0_data:/data
     depends_on:
@@ -272,6 +286,11 @@ services:
       # check). Default 0 so a FRESH install can still download all-MiniLM-L6-v2
       # on first boot; set HF_HUB_OFFLINE=1 in .env once the model is cached.
       - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-0}
+      # Privacy (Y-94), pinned v0.13.5. The image already sets SCARF_NO_ANALYTICS, DO_NOT_TRACK and ANONYMIZED_TELEMETRY; not repeated.
+      - ENABLE_VERSION_UPDATE_CHECK=${ENABLE_VERSION_UPDATE_CHECK:-false}   # no call to api.github.com/repos/open-webui/open-webui/releases
+      - ENABLE_COMMUNITY_SHARING=${ENABLE_COMMUNITY_SHARING:-false}         # UI hardening: no share-to-openwebui.com. Persistent ConfigVar: applies on a fresh DB only (Y-16)
+      - PIP_DISABLE_PIP_VERSION_CHECK=${PIP_DISABLE_PIP_VERSION_CHECK:-1}   # pip (run for a function's frontmatter requirements) no longer asks pypi.org for a newer pip
+      - ENABLE_OPENAI_API=${ENABLE_OPENAI_API:-false}                       # no calls to api.openai.com (Aetulla uses Ollama only). Persistent setting: fresh DB only
     volumes:
       - open-webui_data:/app/backend/data
     extra_hosts:
@@ -307,6 +326,7 @@ services:
       - STT_MODEL=${STT_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}
       - STT_COMPUTE_TYPE=${STT_COMPUTE_TYPE:-int8_float16}
       - STT_BEAM_SIZE=${STT_BEAM_SIZE:-1}
+      - HF_HUB_DISABLE_TELEMETRY=${HF_HUB_DISABLE_TELEMETRY:-1}   # Privacy (Y-94): huggingface_hub 2.3.0 usage ping (model downloads are Y-58)
       - TZ=${TZ:-UTC}
     volumes:
       - stt_hf:/cache/hf

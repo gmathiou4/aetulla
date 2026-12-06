@@ -120,6 +120,64 @@ matters) backed by a **named volume on a directory** — WSL2/Docker Desktop
 single-file bind-mounts are broken at the runc level and silently wipe the
 DB on container recreate. Never bind-mount the DB file directly.
 
+## Privacy
+
+Aetulla is local-first. The services it ships with would otherwise phone home, so every telemetry and update-check
+switch is **off by default in `docker-compose.yml`**. You do not edit `.env` to get this; each flag can be overridden
+there if you want it back (`.env.example` lists the names).
+
+### Telemetry and update checks (off)
+
+| Flag (default in compose) | Service | What it stops |
+|---|---|---|
+| `QDRANT__TELEMETRY_DISABLED=true` | Qdrant | usage reports to `telemetry.qdrant.io` |
+| `MEM0_TELEMETRY=False` | Mem0 | PostHog events to `us.i.posthog.com` (not anonymous) |
+| `N8N_DIAGNOSTICS_ENABLED=false` | n8n | PostHog (`ph.n8n.io`) and `telemetry.n8n.io` |
+| `N8N_VERSION_NOTIFICATIONS_ENABLED=false` | n8n | version check against `api.n8n.io` |
+| `N8N_VERSION_NOTIFICATIONS_WHATS_NEW_ENABLED=false` | n8n | "what's new" fetch from `api.n8n.io` |
+| `N8N_TEMPLATES_ENABLED=false` | n8n | template library fetch from `api.n8n.io` |
+| `N8N_VERIFIED_PACKAGES_ENABLED=false` | n8n | fetch of the vetted community-nodes list from `api.n8n.io` |
+| `N8N_DISABLED_MODULES=mcp-registry` | n8n | the MCP-server catalogue module, which fetches `api.n8n.io/api/mcp-servers` at every start |
+| `N8N_DYNAMIC_BANNERS_ENABLED=false` | n8n | banner fetch from `api.n8n.io` |
+| `ENABLE_VERSION_UPDATE_CHECK=false` | Open WebUI | release check against `api.github.com` |
+| `PIP_DISABLE_PIP_VERSION_CHECK=1` | Open WebUI | `pip` asking `pypi.org` for a newer `pip` (it runs for a function's frontmatter requirements) |
+| `ENABLE_OPENAI_API=false` | Open WebUI | the default OpenAI connection (`api.openai.com`); Aetulla uses Ollama only. **Fresh installs only; Y-16 brings it to existing installs** (it is a persistent setting). |
+| `LITELLM_TELEMETRY_DISABLED=true` | LiteLLM | LiteLLM's opt-in usage reporting (the old name `LITELLM_TELEMETRY` was never read in 1.111.1) |
+| `LITELLM_LOCAL_MODEL_COST_MAP=True` | LiteLLM | startup fetch of the model price map from `raw.githubusercontent.com` |
+| `LITELLM_LOCAL_BLOG_POSTS=True` | LiteLLM | blog feed fetch from `docs.litellm.ai` |
+| `LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS=True` | LiteLLM | header-map fetch from `raw.githubusercontent.com` |
+| `HF_HUB_DISABLE_TELEMETRY=1` | stt (voice profile) | Hugging Face usage ping |
+
+Already off inside the Open WebUI image, so not repeated: `SCARF_NO_ANALYTICS`, `DO_NOT_TRACK`, `ANONYMIZED_TELEMETRY`.
+
+### UI hardening (off; not network telemetry in the pinned versions)
+
+| Flag | Service | What it does |
+|---|---|---|
+| `ENABLE_COMMUNITY_SHARING=false` | Open WebUI | hides sharing to openwebui.com. A persistent setting: it applies on a fresh database; on an existing install change it in the admin UI. |
+| `N8N_PERSONALIZATION_ENABLED=false` | n8n | no onboarding survey |
+
+### Known exceptions
+
+- **Model downloads.** Open WebUI (embedding model) and the voice service fetch models from Hugging Face on first boot. That is a download, not telemetry; offline mode is a separate setting (`HF_HUB_OFFLINE=1` once cached).
+- **Web search.** If you use Open WebUI's web search, the queries and the pages fetched go to the internet. That is your action.
+- **LiteLLM admin UI.** Opening the autorouter page makes LiteLLM fetch presets from GitHub. LiteLLM listens on `127.0.0.1` only and nothing in the stack opens that page.
+- **Ollama** runs on the host, outside this compose file, with its own settings.
+- **Image pulls** (`docker pull`) contact the registries; that is Docker, not the services.
+- **Voice services.** `stt` and `tts` (optional, experimental `voice` profile) are not exercised by `egress-check` yet. `HF_HUB_DISABLE_TELEMETRY` on `stt` is set but not capture-verified.
+
+### Verify
+
+```bash
+bin/egress-check.sh --minutes 30
+```
+
+It takes a verified backup, starts a packet capture on the Docker VM's network, recreates the running stack under capture,
+drives chats (one that writes a memory, then a recall question), an n8n page and a headless browser load of Open WebUI and
+n8n, then prints every DNS name and outbound connection made by a container, classified as telemetry / update-check / model-download / infra / other. Traffic that comes from Docker Desktop itself is listed separately and does not count.
+Exit code 0 means zero telemetry, zero update checks and nothing unexplained; 1 means findings; 2 means the check could not run.
+It deletes the test memory it creates.
+
 ## Troubleshooting
 
 **`docker logs mem0` shows `AttributeError: 'Completions' object has no
