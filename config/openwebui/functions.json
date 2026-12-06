@@ -4,7 +4,9 @@
     "valves": {
       "user_id": "${MEM0_USER_ID:-default_user}",
       "collection": "${QDRANT_COLLECTION:-openmemory_default}",
-      "embed_model": "${EMBED_MODEL:-nomic-embed-text}"
+      "embed_model": "${EMBED_MODEL:-nomic-embed-text}",
+      "top_k": 20,
+      "score_threshold": 0.35
     }
   }
 }
