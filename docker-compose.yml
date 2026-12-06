@@ -25,7 +25,7 @@ services:
     container_name: ${AETULLA_CTR_PREFIX:-}n8n
     restart: unless-stopped
     ports:
-      - "${N8N_PORT:-5678}:5678"
+      - "127.0.0.1:${N8N_PORT:-5678}:5678"          # loopback only
     environment:
       - N8N_HOST=127.0.0.1
       - N8N_PORT=5678
@@ -248,10 +248,12 @@ services:
     container_name: ${AETULLA_CTR_PREFIX:-}open-webui
     restart: unless-stopped
     ports:
-      - "${OPEN_WEBUI_PORT:-3000}:8080"
+      - "127.0.0.1:${OPEN_WEBUI_PORT:-3000}:8080"   # loopback only (container port is 8080)
     environment:
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       - WEBUI_AUTH=true
+      # Browser origins allowed for CORS and Socket.IO, ';'-separated. Default: localhost only (Open WebUI's own default is *).
+      - "CORS_ALLOW_ORIGIN=${CORS_ALLOW_ORIGIN:-http://localhost:${OPEN_WEBUI_PORT:-3000};http://127.0.0.1:${OPEN_WEBUI_PORT:-3000}}"
       - ENABLE_SIGNUP=${ENABLE_SIGNUP:-false}
       # If unset, Open WebUI generates and persists its own key under
       # /app/backend/data on first boot — sessions still survive restarts.
