@@ -213,8 +213,9 @@ releases that this repo has not tested together, and also updates your Ollama
 models except the embedding model (skip that with `--no-models`). An update:
 
 1. **Backs up** the Open WebUI, Mem0 and n8n databases, their files, every
-   Qdrant collection and `.env` to `~/.aetulla/backups` (the newest 3 are
-   kept). If the backup fails, nothing is changed. Backups contain your
+   Qdrant collection and `.env` to `~/.aetulla/backups`, and keeps the images
+   built on your machine under backup tags (the newest 3 backups are kept; older
+   ones are deleted with their tags). If the backup fails, nothing is changed. Backups contain your
    secrets and memories, so treat that folder as private.
 2. **Applies** the new versions. `latest` goes one component at a time, with
    Qdrant last.
@@ -230,7 +231,8 @@ its data: anything written since that backup is lost. It first checks the backup
 and the free disk space, and changes nothing if that fails. If a database or a Qdrant
 collection cannot be restored and checked, the rollback exits with an error and
 leaves the stack stopped: fix the cause and run the command it prints. A copy of
-the replaced Qdrant data is kept in the backup folder. The Ollama program itself
+the replaced Qdrant data is kept in the backup folder. `docker image prune -a`
+deletes the images kept for rollback, and rollback then refuses to run. The Ollama program itself
 is left alone unless you pass `--with-ollama` (Linux with systemd only).
 
 **Chat probe.** `status` and `update` finish by sending one short message

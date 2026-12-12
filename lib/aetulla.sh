@@ -189,6 +189,62 @@ else:
 PY
 }
 
+# --- locally built images in backups ---------------------------------------
+# A rebuild moves the image name; Docker (containerd image store) then deletes the old image even while a container
+# runs from it. So every backup holds its images under its own tag, listed in BK/image-tags.
+img_repo() { local i=${1%%@*}; [[ ${i##*/} != *:* ]] || i=${i%:*}; echo "$i"; }
+keep_image() { # keep_image SERVICE IMAGE_ID BK
+    local tag; tag="$(img_repo "$(local_image_name "$1")"):aetulla-backup-$(basename "$3")"
+    docker tag "$2" "$tag" && echo "$tag" >> "$3/image-tags"
+}
+backup_local_images() { # backup_local_images BK : record what each locally built service RUNS; any failure fails the backup
+    local BK=$1 s c id tag
+    : > "$BK/local-images.env"
+    for s in "${LOCAL_BUILDS[@]}"; do
+        c=$(cn "$s")
+        docker inspect "$c" >/dev/null 2>&1 || { warn "$s: no container — its image is not in this backup"; continue; }
+        [[ "$(ctr_image "$s")" != mcr.microsoft.com/playwright:* ]] || continue     # legacy registry image: images.prev.yml has it
+        id=$(docker inspect -f '{{.Image}}' "$c") || { bad "$s: cannot read the running image"; return 1; }
+        if docker image inspect "$id" >/dev/null 2>&1; then
+            keep_image "$s" "$id" "$BK" || { bad "$s: could not tag the running image"; return 1; }
+        else   # already rebuilt since this container started: the only copy left is the container itself
+            tag="$(img_repo "$(local_image_name "$s")"):aetulla-backup-$(basename "$BK")"
+            docker commit "$c" "$tag" >/dev/null && echo "$tag" >> "$BK/image-tags" &&
+                id=$(docker image inspect -f '{{.Id}}' "$tag") || { bad "$s: the running image is gone and the container could not be saved"; return 1; }
+            warn "container $c: its image no longer exists (rebuilt since it started) — saved the container itself with docker commit"
+        fi
+        echo "$s=$id" >> "$BK/local-images.env"
+    done
+    echo "LOCAL_IMAGES=1" >> "$BK/meta.env"
+}
+drop_backup_images() { # drop_backup_images BK : before a pruned backup is deleted
+    local t s
+    if [[ -f "$1/image-tags" ]]; then
+        while read -r t; do docker image rm "$t" >/dev/null 2>&1 || warn "could not remove image tag $t"; done < "$1/image-tags"
+    fi
+    for s in "${LOCAL_BUILDS[@]}"; do docker image rm "aetulla-rollback/$s:$(basename "$1")" >/dev/null 2>&1; done   # tags of earlier releases
+    return 0
+}
+local_images_usable() { # local_images_usable BK : refuse BEFORE anything is stopped
+    local s id
+    grep -q '^LOCAL_IMAGES=1' "$1/meta.env" 2>/dev/null || warn "this backup has no full image record: locally built images may NOT be restored"
+    [[ -f "$1/local-images.env" ]] || return 0
+    while IFS='=' read -r s id; do
+        [[ -z "$s" ]] || docker image inspect "$id" >/dev/null 2>&1 || { bad "the $s image recorded in this backup no longer exists"; return 1; }
+    done < "$1/local-images.env"
+}
+verify_local_images() { # verify_local_images BK [SERVICE...] : the containers run the recorded image ids
+    local bk=$1 s id have rc=0; shift
+    [[ -f "$bk/local-images.env" ]] || return 0
+    while IFS='=' read -r s id; do
+        [[ -n "$s" ]] || continue
+        [[ $# -eq 0 || " $* " == *" $s "* ]] || continue
+        have=$(docker inspect -f '{{.Image}}' "$(cn "$s")" 2>/dev/null)
+        [[ "$have" == "$id" ]] || { bad "$s runs ${have:0:19}, the backup recorded ${id:0:19}"; rc=1; }
+    done < "$bk/local-images.env"
+    return $rc
+}
+
 # --- backup ---------------------------------------------------------------
 helper_image() { ctr_image open-webui || compose_image open-webui; }
 vol_exists() { docker volume inspect "$(vol "$1")" >/dev/null 2>&1; }
@@ -253,7 +309,12 @@ backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) o
     # verified; a stopped store is tarred instead. The server-side snapshot is deleted once downloaded.
     local q snap cl before
     q="http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)"
-    if is_running mem0_store && curl -fsS -m 5 "$q/readyz" >/dev/null 2>&1; then
+    if is_running mem0_store; then
+        local t=0
+        until qd_ready; do
+            sleep 2; t=$((t + 2))
+            [[ $t -lt 60 ]] || { bad "qdrant is running but not ready after ${t}s — not copying a live volume"; return 1; }
+        done
         mkdir -p "$BK/qdrant"
         before=$(qd_state) || { bad "qdrant: cannot read collections"; return 1; }
         for cl in $(printf '%s\n' "$before" | cut -d' ' -f1); do
@@ -288,16 +349,11 @@ backup_create() { # sets BK; writes meta.env, manifest.json, DB copies, files tg
     { echo "TS=$(basename "$BK")"; echo "GIT_MODE=$GIT_MODE"; echo "PREV_GIT_REF=$(git -C "$AET_ROOT" rev-parse HEAD 2>/dev/null)"
       echo "QDRANT_COLLECTION=$coll"; echo "PREV_QDRANT_IMAGE=$(ctr_image mem0_store)"; echo "PREV_PLAYWRIGHT=$(ctr_pw_version playwright)"; } > "$BK/meta.env"
     cp -p "$AET_ROOT/.env" "$BK/.env.bak"; chmod 600 "$BK/.env.bak"   # never in the repo root
-    snapshot_images "$BK/images.prev.yml"
     # keep the images local builds were running, so rollback needs no rebuild/network
-    local s id
-    for s in "${LOCAL_BUILDS[@]}"; do
-        [[ "$(ctr_image "$s")" == "$(local_image_name "$s")" ]] || continue   # legacy registry image: handled by the override
-        id=$(docker inspect -f '{{.Image}}' "$(cn "$s")" 2>/dev/null) || continue
-        docker tag "$id" "aetulla-rollback/$s:$(basename "$BK")" && echo "$s=$id" >> "$BK/local-images.env"
-    done
+    backup_local_images "$BK" || { drop_backup_images "$BK"; mv "$BK" "$AET_BACKUP_ROOT/failed-$(basename "$BK")"; return 1; }
+    snapshot_images "$BK/images.prev.yml"
     # retention: newest N survive (portable: no GNU head -n -N)
-    find "$AET_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort -r | tail -n +$((AET_BACKUP_KEEP + 1)) | while read -r old; do rm -rf "$old"; done
+    find "$AET_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort -r | tail -n +$((AET_BACKUP_KEEP + 1)) | while read -r old; do drop_backup_images "$old"; rm -rf "$old"; done
     ok "backup $BK ($(fmt_size "$BK"))"
     python3 -I - "$BK/manifest.json" <<'PY'
 import json, sys
@@ -393,13 +449,14 @@ cmd_backup() {
 # --- restore (used by rollback) --------------------------------------------
 # Put the locally built images (mem0, web-extractor, playwright) back under their compose names.
 restore_local_images() { # restore_local_images BK
-    local s id img
+    local s id img rc=0
     [[ -f "$1/local-images.env" ]] || return 0
     while IFS='=' read -r s id; do
         [[ -n "$s" ]] || continue
         img=$(local_image_name "$s")
-        [[ -n "$img" ]] && docker tag "$id" "$img"
+        docker tag "$id" "$img" || { bad "could not retag the $s image as $img"; rc=1; }
     done < "$1/local-images.env"
+    return $rc
 }
 restore_data() { # restore_data BK  (stack must be stopped). Hard gate: logical hash == manifest BEFORE start.
     local bk=$1 helper mounts=()
@@ -750,7 +807,7 @@ do_rollback() { # do_rollback BK
     local bk=$1 pw legacy=
     local HEALTH_FORCE_FAIL=          # a forced failure must not poison the rollback's own checks
     echo; warn "ROLLBACK from $bk"
-    { qd_backup_usable "$bk" && qd_space_ok "$bk"; } || { bad "rollback not started, nothing was restored. Backup: $bk"; return 1; }
+    { qd_backup_usable "$bk" && qd_space_ok "$bk" && local_images_usable "$bk"; } || { bad "rollback not started, nothing was restored. Backup: $bk"; return 1; }
     local s running=()
     for s in "${CORE_SERVICES[@]}"; do is_running "$s" && running+=("$(cn "$s")"); done
     if (( ${#running[@]} )) && ! docker stop "${running[@]}" >/dev/null 2>&1; then
@@ -766,10 +823,13 @@ do_rollback() { # do_rollback BK
         bad "Qdrant restore FAILED — stack left stopped (do not run 'aetulla up'). Retry: bin/aetulla rollback $bk"
         return 1
     fi
-    restore_local_images "$bk"
     if [[ "$(env_get "$bk/meta.env" GIT_MODE)" == release ]]; then
-        git -C "$AET_ROOT" checkout --quiet "$(env_get "$bk/meta.env" PREV_GIT_REF)" && info "git: back to previous release"
+        git -C "$AET_ROOT" checkout --quiet "$(env_get "$bk/meta.env" PREV_GIT_REF)" ||
+            { AET_OVERRIDES=(); bad "git checkout of the previous release FAILED — stack left stopped. Retry: bin/aetulla rollback $bk"; return 1; }
+        info "git: back to previous release"
     fi
+    restore_local_images "$bk" ||
+        { AET_OVERRIDES=(); bad "image restore FAILED — stack left stopped. Retry: bin/aetulla rollback $bk"; return 1; }
     # Backups of a legacy install carry the registry Playwright image, whose version lived in an
     # `npx -y playwright@X` run command: restore that command too (one-time migration shim).
     pw=$(sed -n 's|^    image: mcr.microsoft.com/playwright:v\([0-9.]*\)-noble$|\1|p' "$bk/images.prev.yml")
@@ -778,11 +838,16 @@ do_rollback() { # do_rollback BK
         printf 'services:\n  playwright:\n    command: ["/bin/sh","-c","npx -y playwright@%s run-server --port 3000 --host 0.0.0.0"]\n' "$pw" > "$legacy"
         AET_OVERRIDES+=("$legacy")
     fi
-    dc up -d --no-build "${CORE_SERVICES[@]}" >/dev/null 2>&1 || { bad "could not start previous versions"; AET_OVERRIDES=(); return 1; }
+    # compose keeps a container whose content looks unchanged: recreate the local builds so they run the recorded ids
+    local locals; locals=$(cut -d= -f1 "$bk/local-images.env" 2>/dev/null)
+    # shellcheck disable=SC2086  # service names, split on purpose
+    { [[ -z "$locals" ]] || dc up -d --no-build --no-deps --force-recreate $locals >/dev/null 2>&1; } &&
+        dc up -d --no-build "${CORE_SERVICES[@]}" >/dev/null 2>&1 || { bad "could not start previous versions"; AET_OVERRIDES=(); return 1; }
     health_all
     local rc=$?
     echo "  data check after healthy (integrity, schema version, no lost rows):"
     verify_after_health "$bk" || { bad "data check after healthy FAILED"; rc=1; }
+    verify_local_images "$bk" || { bad "image check FAILED"; rc=1; }
     AET_OVERRIDES=()
     [[ -n "${legacy:-}" ]] && rm -f "$legacy"
     return $rc
