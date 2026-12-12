@@ -172,10 +172,13 @@ These steps confirm it.
    Expect `"size": 768` (or whatever `EMBED_DIMS` you set). If it shows the
    wrong size, your embedder model changed after the collection already
    existed — mem0 does not re-dimension an existing collection. Deleting it
-   **erases the stored memory vectors**, so back up first, then let the next
-   write recreate it:
+   **erases the stored memory vectors**, so back up first. Mem0 creates the
+   collection only when its client starts, so restart it after the delete; the
+   next write then creates the collection again:
    ```bash
-   bin/aetulla backup all && curl -s -X DELETE "http://127.0.0.1:6333/collections/$COL"
+   bin/aetulla backup all \
+     && curl -fsS -X DELETE "http://127.0.0.1:6333/collections/$COL" \
+     && docker compose restart mem0
    ```
 
 3. **Store and read back a memory.** The username must be the one in `.env`
@@ -205,10 +208,15 @@ These steps confirm it.
 ```bash
 bin/aetulla update --dry-run            # show current -> target, change nothing
 bin/aetulla update                      # newest upstream versions (channel: latest)
-bin/aetulla update --channel locked     # exactly the versions pinned in this repo
+bin/aetulla update --channel locked     # pinned versions, no upstream lookup (see below)
 ```
 
-`locked` installs the set in `versions.lock`. `latest` resolves newer upstream
+`locked` installs the set in `versions.lock`, until a `latest` update has
+succeeded for at least one component on this machine. From then on
+`~/.aetulla/resolved.lock` exists and takes precedence: `locked` stays on the
+versions recorded there, even where this repo's `versions.lock` differs
+(`--dry-run --channel locked` still lists the `versions.lock` targets).
+`latest` resolves newer upstream
 releases that this repo has not tested together, and also updates your Ollama
 models except the embedding model (skip that with `--no-models`). An update:
 
@@ -372,10 +380,16 @@ It deletes the test memory it creates. It needs bash 4 or newer, so it does not 
 
 **`docker compose logs mem0` shows `AttributeError: 'Completions' object has no
 attribute ...` or similar on writes.** You're running the unpatched upstream
-image. Rebuild: `docker compose build --no-cache mem0 && docker compose up -d mem0`.
+image. Rebuild it on your installed versions, then recreate the container (run
+in the `aetulla` folder):
+```bash
+LOCK="${AETULLA_HOME:-$HOME/.aetulla}/resolved.lock"; [ -f "$LOCK" ] || LOCK=versions.lock
+docker compose --env-file .env --env-file "$LOCK" build --no-cache mem0 \
+  && bin/aetulla up --recreate mem0
+```
 
 **Qdrant collection has the wrong vector size / writes silently fail to
-embed.** See "First-run checklist" step 2 above — back up, delete and let it recreate.
+embed.** See "First-run checklist" step 2 above — back up, delete and restart `mem0`.
 
 **`open-webui` can't reach `mem0`/`qdrant`/`ollama`.** The
 containers that call Ollama reach the host via `host.docker.internal` + `extra_hosts: host.docker.internal:host-gateway`

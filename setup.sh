@@ -80,11 +80,15 @@ echo "=== [2/6] Writing .env ==="
 # n8n encrypts saved credentials with this key and keeps it in its volume, so a re-run must reuse it.
 # Read it BEFORE .env.example replaces .env.
 N8N_KEY=$(prev N8N_ENCRYPTION_KEY)
+# .env and its copies hold that key and other secrets: owner-only, set BEFORE anything is written to them.
 if [[ -f .env ]]; then
+    chmod 600 .env
     warn ".env already exists, backing up to .env.bak.$(date +%s)"
-    cp .env ".env.bak.$(date +%s)"
+    cp .env ".env.bak.$(date +%s)"          # a new copy takes the source's mode
 fi
-cp .env.example .env
+chmod 600 .env.bak.* 2>/dev/null || true    # copies left by earlier runs
+touch .env && chmod 600 .env
+cp .env.example .env                        # cp onto an existing file keeps its mode
 if [[ -n "$N8N_KEY" ]]; then
     ok "kept existing N8N_ENCRYPTION_KEY"
 else
