@@ -2,117 +2,295 @@
 
 # Aetulla
 
-Local, fully-offline AI stack: Open WebUI + Mem0/OpenMemory (long-term memory)
+Local-first AI stack: Open WebUI + Mem0/OpenMemory (long-term memory)
 + Qdrant (vector store) + n8n (automation) + Playwright/Trafilatura (web
 extraction). Chat/embedding models run on a **native host Ollama install** —
 not containerized.
 
+Chats, memories and model inference stay on your machine. Installing needs
+internet: the first run downloads container images, the Ollama models and Open
+WebUI's embedding model. See [Privacy](#privacy) for what can still go out
+after that.
+
+## Aetulla in plain words
+
+Aetulla is a private AI assistant that runs on your own computer. You chat with
+it in your web browser, and your conversations stay on your machine. It is free,
+and its code is public.
+
+**What it can do**
+
+- Chat with you in your web browser.
+- Remember things you tell it, and use them in later chats.
+- Answer without sending your messages to an AI company.
+
+**What you need**
+
+- A Mac, a Windows PC (using WSL2, a Linux system inside Windows) or a Linux PC.
+  The author runs this stack daily on Windows 11 + WSL2 (NVIDIA GPU); the full
+  `setup.sh` run was also tested on an 8 GB M1 Mac. Plain Linux is untested.
+- 16 GB of memory (RAM) or more. With less, use the smaller model in step 3.
+- About 25 GB of free disk space.
+- Internet for the first setup, which downloads about 10 GB.
+
+**Install**
+
+1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/)
+   (it runs the app's parts) and [Ollama](https://ollama.com/download) (it runs
+   the AI model). Open both once.
+   On Windows, first run `wsl --install` in PowerShell, turn on WSL integration
+   in Docker Desktop, and install Ollama inside Ubuntu (the Linux system).
+2. Open the Terminal, a window where you type commands. On a Mac: press
+   Command+Space, type `Terminal`, press Enter. On Windows: open **Ubuntu** from
+   the Start menu.
+3. Copy these lines, paste them into the Terminal and press Enter:
+   ```bash
+   git clone https://github.com/gmathiou4/aetulla.git
+   cd aetulla
+   ./setup.sh
+   ```
+   With less than 16 GB of memory, type this as the last line instead:
+   `LLM_MODEL=qwen2.5:3b-instruct ./setup.sh`
+   Also set Docker Desktop → Settings → Resources → Memory to about 3 GB. If
+   the only error at the end is the memory check, you can still use the app.
+   If a Mac offers to install "command line developer tools", accept, then run
+   the lines again.
+4. It asks two questions. Press Enter to accept each suggested answer. (The
+   second is your timezone: type yours if the suggestion is wrong.)
+5. Wait. The first time often takes 30 minutes or more, depending on your
+   internet speed.
+
+**Start using it**
+
+1. Open <http://localhost:3000> in your browser.
+2. To see your sign-in email (first line) and password (second line), run:
+   ```bash
+   cat ~/.aetulla/owui-admin
+   ```
+3. The model **Aetulla (Memory)** is already selected. Type and start chatting.
+
+Today setup takes a few terminal commands; a one-click installer is planned. If
+something goes wrong, see the technical [Install](#install) and
+[Troubleshooting](#troubleshooting) sections.
+
 ## Prerequisites
 
 - Docker + Docker Compose v2 (`docker compose version`)
-- [Ollama](https://ollama.com) installed natively on the host (WSL2, Linux, or macOS)
+- [Ollama](https://ollama.com) installed natively on the host (WSL2, Linux, or macOS) and running
+- `git`, `python3`, `curl` and `openssl` on the host
 - NVIDIA GPU + drivers recommended for the `qwen3:8b` chat + memory model; CPU-only works but is slow
-- ~10GB disk for models, ~2GB for containers/volumes
+- ~10GB disk for models, ~15GB for container images and volumes
 - **≥16GB RAM recommended.** On an 8GB machine the model competes with Docker
-  Desktop's own VM (default 4GB), which can cause heavy swapping and stall
-  memory writes: lower Docker Desktop's memory allocation (Settings →
-  Resources → Memory, ~2GB) before first boot.
-
-Pull the required models before first boot:
-
-```bash
-ollama pull qwen3:8b
-ollama pull nomic-embed-text
-```
+  Desktop's own VM, which can cause heavy swapping and stall memory writes:
+  lower Docker Desktop's memory allocation (Settings → Resources → Memory) to
+  about 3GB and use a smaller model (see below).
 
 ## Install
 
 ```bash
-git clone git@github.com:gmathiou4/ai-stack.git
-cd ai-stack
-cp .env.example .env
-# edit .env: set N8N_ENCRYPTION_KEY (openssl rand -hex 32), review OLLAMA_BASE_URL
-docker compose up -d
+git clone https://github.com/gmathiou4/aetulla.git
+cd aetulla
+./setup.sh
 ```
 
-First build compiles the patched `mem0` image (see "Mem0 patches" below) —
-expect a few minutes on first run.
+`setup.sh` asks two questions (memory username, timezone) and then does the
+rest: detects the Ollama URL, writes `.env` with a fresh `N8N_ENCRYPTION_KEY`,
+pulls the models (`qwen3:8b` and `nomic-embed-text`), builds and starts the
+stack, creates the Open WebUI admin account, applies the settings in
+`config/openwebui/`, and runs a memory check. The first run builds the patched
+`mem0` image and downloads several GB, so give it time.
+
+When it finishes, open <http://localhost:3000> and sign in with the account in
+`~/.aetulla/owui-admin` (line 1 email, line 2 password).
+
+**Smaller chat model.** Set `LLM_MODEL` for the run:
+
+```bash
+LLM_MODEL=qwen2.5:3b-instruct ./setup.sh
+```
+
+This model was tested on an 8GB M1 Mac (Docker Desktop VM at 3GB). The stack
+came up and an ordinary personal fact was stored, but the final recall check
+failed because the 3B model extracted no fact from the installer's test
+sentence. In that case `setup.sh` ends with "finished with errors" although
+the stack is running; step 3 below checks memory by hand.
+
+**Re-running `setup.sh`** rewrites `.env` from the template and keeps the old
+file as `.env.bak.<timestamp>`. It also generates a new `N8N_ENCRYPTION_KEY`,
+which does not match an existing n8n volume: afterwards, copy the old key back
+into `.env` and run `bin/aetulla up`. To just start an installed stack, use
+`bin/aetulla up` and skip `setup.sh`.
 
 ## Port map
 
-| Service      | Host port (default) | Purpose                          |
-|--------------|----------------------|-----------------------------------|
-| open-webui   | 3000                  | Chat UI                          |
-| n8n          | 5678                  | Workflow automation              |
-| mem0         | 8765 (127.0.0.1 only) | OpenMemory REST API              |
-| mem0_store   | 6333 / 6334 (127.0.0.1 only) | Qdrant HTTP / gRPC        |
+| Service    | Host address (default)           | Purpose                                      |
+|------------|----------------------------------|----------------------------------------------|
+| open-webui | `127.0.0.1:3000`                 | Chat UI                                      |
+| n8n        | `127.0.0.1:5678`                 | Workflow automation                          |
+| mem0       | `127.0.0.1:8765`                 | OpenMemory REST API                          |
+| mem0_store | `127.0.0.1:6333` / `127.0.0.1:6334` | Qdrant HTTP / gRPC                        |
+| litellm    | `127.0.0.1:4000`                 | Model gateway; only with `LITELLM_MASTER_KEY` set |
+| stt        | `127.0.0.1:8010`                 | Speech-to-text; `voice` profile, experimental |
+| tts        | `127.0.0.1:8020`                 | Text-to-speech; `voice` profile, experimental |
 
-`mem0` and `mem0_store` bind to `127.0.0.1` only — not exposed on the LAN.
-Adjust in `.env` if you need remote access (and add auth in front of them
-first, neither has any).
+Every published port binds to `127.0.0.1`, so nothing is reachable from the
+LAN. The `*_PORT` variables in `.env` change the port numbers, not the bind
+address. `mem0` and `mem0_store` have no authentication: put an authenticated
+proxy in front of them before exposing them anywhere. `playwright` and
+`web-extractor` publish no host port.
+
+The LiteLLM aliases in `litellm/config.yaml` point at models `setup.sh` does
+not install. Edit that file before you set `LITELLM_MASTER_KEY`.
 
 ## First-run checklist
 
-1. **Verify all containers are up:**
+`setup.sh` already seeds the memory user, the Mem0 filter and the chat model.
+These steps confirm it.
+
+1. **Check the stack:**
    ```bash
    docker compose ps
+   bin/aetulla status
    ```
-   Expect 7 services, `open-webui` shows `(healthy)`.
+   Expect 7 services, with `open-webui` and `mem0` showing `(healthy)`.
+   `status` also runs the health checks and the chat probe (see
+   [Updating](#updating)).
 
-2. **Seed the OpenMemory user** (OpenMemory does NOT auto-create users on a
-   plain REST write — a write for an unknown user 404s "User not found").
-   The simplest seed is one inferred write, which also doubles as the smoke
-   test in step 4.
-
-3. **Verify the Qdrant collection came up at the right dimensionality:**
+2. **Check the Qdrant collection.** It is named after the memory username,
+   `openmemory_<username>`. Read the name from `.env` (run this in the
+   `aetulla` folder):
    ```bash
-   curl -s http://127.0.0.1:6333/collections/${QDRANT_COLLECTION:-openmemory_default} | python3 -m json.tool | grep -A2 '"vectors"'
+   COL=$(grep -m1 '^QDRANT_COLLECTION=' .env | cut -d= -f2)
+   COL=${COL:-openmemory_default}
+   curl -s "http://127.0.0.1:6333/collections/$COL" | python3 -m json.tool | grep -A2 '"vectors"'
    ```
    Expect `"size": 768` (or whatever `EMBED_DIMS` you set). If it shows the
    wrong size, your embedder model changed after the collection already
-   existed — mem0 does not re-dimension an existing collection. Delete it and
-   let the next write recreate it:
+   existed — mem0 does not re-dimension an existing collection. Deleting it
+   **erases the stored memory vectors**, so back up first, then let the next
+   write recreate it:
    ```bash
-   curl -s -X DELETE http://127.0.0.1:6333/collections/${QDRANT_COLLECTION:-openmemory_default}
+   bin/aetulla backup all && curl -s -X DELETE "http://127.0.0.1:6333/collections/$COL"
    ```
 
-4. **End-to-end smoke test:**
+3. **Store and read back a memory.** The username must be the one in `.env`
+   (an unknown one returns 404 "User not found"):
    ```bash
-   bash scripts/test-mem0.sh
+   USER_ID=$(grep -m1 '^MEM0_USER_ID=' .env | cut -d= -f2)
+   USER_ID=${USER_ID:-default_user}
+   curl -sS -X POST http://127.0.0.1:8765/api/v1/memories/ \
+     -H "Content-Type: application/json" \
+     -d "{\"user_id\":\"$USER_ID\",\"text\":\"My favourite editor is vim.\",\"infer\":true}"
+   curl -sS -X POST http://127.0.0.1:8765/api/v1/memories/filter \
+     -H "Content-Type: application/json" \
+     -d "{\"user_id\":\"$USER_ID\",\"page\":1,\"size\":20}"
    ```
-   Pushes LLM/embedder config, writes an inferred memory, reads it back via
-   `POST /api/v1/memories/filter`, confirms the Qdrant collection exists.
-   Expect no errors in any step. (The script deliberately uses `/filter`
-   instead of `GET /api/v1/memories/` to read memories back — see
-   Troubleshooting below for why.)
+   This stores a real memory, so use a fact you are happy to keep. The second
+   call should list it. If it does not, the chat model extracted nothing: try
+   another sentence or a larger model.
 
-5. **Enable memory in Open WebUI:** create/import a model with the Mem0
-   filter function attached (`Workspace → Functions → Mem0 Memory`, toggle
-   it **on** — this is a separate step from binding it to a model; a newly
-   created function defaults to disabled and binding alone does not enable
-   it). Attach the filter to a model under `Workspace → Models → [model] →
-   Filters`, and turn the model's built-in Memory feature **off** (the Mem0
-   filter replaces it).
+4. **Chat with memory.** Pick **Aetulla (Memory)** in Open WebUI. It has the
+   Mem0 filter (version 1.4.1) attached and Open WebUI's built-in memory
+   turned off. To add memory to another model, attach the filter under
+   `Workspace → Models → [model] → Filters` and turn off that model's built-in
+   Memory.
+
+## Updating
+
+```bash
+bin/aetulla update --dry-run            # show current -> target, change nothing
+bin/aetulla update                      # newest upstream versions (channel: latest)
+bin/aetulla update --channel locked     # exactly the versions pinned in this repo
+```
+
+`locked` installs the set in `versions.lock`. `latest` resolves newer upstream
+releases that this repo has not tested together, and also updates your Ollama
+models except the embedding model (skip that with `--no-models`). An update:
+
+1. **Backs up** the Open WebUI, Mem0 and n8n databases, their files, every
+   Qdrant collection and `.env` to `~/.aetulla/backups` (the newest 3 are
+   kept). If the backup fails, nothing is changed. Backups contain your
+   secrets and memories, so treat that folder as private.
+2. **Applies** the new versions. `latest` goes one component at a time, with
+   Qdrant last.
+3. **Checks health**: every service, the Playwright version match, the Mem0
+   filter and a vector search.
+4. **Rolls back automatically** if a health check fails: `latest` restores the
+   failed component, `locked` restores the whole stack. If only n8n fails under
+   `locked`, it is restarted on an empty volume and the old data is kept in a
+   separate Docker volume.
+
+`bin/aetulla rollback` restores the newest update backup by hand, including
+its data: anything written since that backup is lost. The Ollama program itself
+is left alone unless you pass `--with-ollama` (Linux with systemd only).
+
+**Chat probe.** `status` and `update` finish by sending one short message
+through Open WebUI, the same path a user takes. It is too short to be stored as
+a memory. The probe never loads a model: if the chat or embedding model is not
+already in memory, or `~/.aetulla/owui-api-key` is missing, it prints
+`SKIPPED, NOT VERIFIED` instead of passing.
+
+### Other commands
+
+| Command | What it does |
+|---|---|
+| `bin/aetulla up` | starts the core services by name, on the installed versions |
+| `bin/aetulla backup all` | backs up and verifies everything (or one of `webui`, `mem0`, `qdrant`, `n8n`) |
+| `bin/aetulla owui bootstrap` | creates the first Open WebUI admin and a restricted API key; never overwrites existing files. `setup.sh` runs it |
+| `bin/aetulla owui apply --dry-run` | shows how Open WebUI differs from `config/openwebui/*.json` |
+| `bin/aetulla owui apply` | backs up Open WebUI, then applies those settings, the filter code and the model list |
+
+Use `bin/aetulla up` rather than a bare `docker compose up`: the bare command
+also starts `litellm`, which cannot run without `LITELLM_MASTER_KEY`.
+
+## Voice (experimental, optional)
+
+Speech-to-text (faster-whisper) and text-to-speech (Piper, English and Greek)
+sit behind the `voice` profile. They are HTTP services only: not connected to
+the chat UI, not started by `setup.sh`, and not health-checked by
+`bin/aetulla`.
+
+```bash
+docker compose --profile voice up -d --no-deps stt tts
+```
+
+`stt` needs an NVIDIA GPU available to Docker, so it does not run on a Mac.
+`tts` runs on the CPU. Both download their models on first start.
 
 ## Mem0 patches
 
-`mem0/openmemory-mcp` ships with two bugs this Kit patches at build time
-(`Dockerfile.mem0` bakes 3 files into the image — see file headers for
-details):
+**OpenMemory is discontinued upstream.** Mem0 removed it from
+[`mem0ai/mem0`](https://github.com/mem0ai/mem0) in July 2026
+([#6530](https://github.com/mem0ai/mem0/pull/6530),
+[commit](https://github.com/mem0ai/mem0/commit/ea2ee0758635a9230bd60855c3fe339170f6cd18)); the current
+`mem0ai/openmemory` repository is a different tool. Aetulla still runs the last
+published `mem0/openmemory-mcp` image, pinned by digest. Do not expect upstream
+fixes, including security fixes.
 
-1. **Vector store misconfigured for local embeddings.** Upstream hardcodes
-   OpenAI's 1536-dim embedder assumptions; patched to read
+`Dockerfile.mem0` applies five patches to that image at build time: four
+replaced files and one script (see the file headers for details).
+
+1. **Vector store and model defaults** (`memory.py.patched`). Upstream
+   hardcodes OpenAI's 1536-dim embedder assumptions; patched to read
    `EMBED_DIMS`/`QDRANT_HOST`/`QDRANT_PORT`/`QDRANT_COLLECTION` from env.
-2. **Two separate config layers must agree.** `memory.py`
-   (`get_default_memory_config()`, the mem0-client itself) and `config.py`
+2. **Config API defaults** (`config.py.patched`). `memory.py.patched`
+   (`get_default_memory_config()`, the mem0-client itself) and this file
    (`get_default_configuration()`, the `/config` API's DB-seed defaults) are
    independent functions — the `/config` API serves from the database, not
    the file, so the file only seeds an *empty* database. Both are patched to
    read the same `LLM_MODEL`/`EMBED_MODEL` env vars.
-3. **Categorization hardcoded to OpenAI's gpt-4o-mini.** Every inferred
-   write triggered a non-fatal error (`categorization.py` used a bare
-   `OpenAI()` client with no base_url override, so it always hit real OpenAI
-   with a dummy key). Repointed at Ollama's OpenAI-compatible endpoint.
+3. **Categorization hardcoded to OpenAI's gpt-4o-mini**
+   (`categorization.py.patched`). Every inferred write triggered a non-fatal
+   error, because a bare `OpenAI()` client always called real OpenAI with a
+   dummy key. Repointed at the local Ollama model.
+4. **Delete left the vector behind** (`memories.py.patched`). Upstream only
+   marked the memory as deleted in SQL; `DELETE /api/v1/memories/` now also
+   removes it from Qdrant.
+5. **Ollama provider** (`patch_mem0_ollama.py`). Upstream pulled every model
+   on each client start, so memory could not start offline; models already
+   present are no longer pulled. It also turns thinking off, because a
+   thinking model returned unparsable JSON. The build aborts if the upstream
+   code no longer matches.
 
 `DATABASE_URL` uses a **4-slash** `sqlite:////data/openmemory.db` path
 (`sqlite:///relative` vs `sqlite:////absolute` — three vs four slashes
@@ -159,11 +337,12 @@ Already off inside the Open WebUI image, so not repeated: `SCARF_NO_ANALYTICS`, 
 
 ### Known exceptions
 
-- **Model downloads.** Open WebUI (embedding model) and the voice service fetch models from Hugging Face on first boot. That is a download, not telemetry; offline mode is a separate setting (`HF_HUB_OFFLINE=1` once cached).
+- **Model downloads.** Open WebUI (embedding model) and the voice service fetch models from Hugging Face on first boot. That is a download, not telemetry; offline mode is a manual switch for now: set `HF_HUB_OFFLINE=1` in `.env` once the Open WebUI model is cached, then run `bin/aetulla up`. It does not apply to the voice services.
 - **Web search.** If you use Open WebUI's web search, the queries and the pages fetched go to the internet. That is your action.
 - **LiteLLM admin UI.** Opening the autorouter page makes LiteLLM fetch presets from GitHub. LiteLLM listens on `127.0.0.1` only and nothing in the stack opens that page.
 - **Ollama** runs on the host, outside this compose file, with its own settings.
 - **Image pulls** (`docker pull`) contact the registries; that is Docker, not the services.
+- **The `aetulla` command.** `bin/aetulla status` asks `api.github.com` for the newest Ollama version, and `bin/aetulla update` contacts GitHub and the image and model registries. Both run on the host, only when you call them.
 - **Voice services.** `stt` and `tts` (optional, experimental `voice` profile) are not exercised by `egress-check` yet. `HF_HUB_DISABLE_TELEMETRY` on `stt` is set but not capture-verified.
 
 ### Verify
@@ -176,30 +355,31 @@ It takes a verified backup, starts a packet capture on the Docker VM's network, 
 drives chats (one that writes a memory, then a recall question), an n8n page and a headless browser load of Open WebUI and
 n8n, then prints every DNS name and outbound connection made by a container, classified as telemetry / update-check / model-download / infra / other. Traffic that comes from Docker Desktop itself is listed separately and does not count.
 Exit code 0 means zero telemetry, zero update checks and nothing unexplained; 1 means findings; 2 means the check could not run.
-It deletes the test memory it creates.
+It deletes the test memory it creates. It needs bash 4 or newer, so it does not run with the bash 3.2 that ships with macOS.
 
 ## Troubleshooting
 
-**`docker logs mem0` shows `AttributeError: 'Completions' object has no
+**`docker compose logs mem0` shows `AttributeError: 'Completions' object has no
 attribute ...` or similar on writes.** You're running the unpatched upstream
 image. Rebuild: `docker compose build --no-cache mem0 && docker compose up -d mem0`.
 
 **Qdrant collection has the wrong vector size / writes silently fail to
-embed.** See "First-run checklist" step 3 above — delete and let it recreate.
+embed.** See "First-run checklist" step 2 above — back up, delete and let it recreate.
 
-**`open-webui` can't reach `mem0`/`qdrant`/`ollama`.** All containers reach
-the host via `host.docker.internal` + `extra_hosts: host.docker.internal:host-gateway`
-(works on WSL2/Docker Desktop and Docker Engine ≥20.10 on Linux). Verify from
+**`open-webui` can't reach `mem0`/`qdrant`/`ollama`.** The
+containers that call Ollama reach the host via `host.docker.internal` + `extra_hosts: host.docker.internal:host-gateway`
+(for WSL2/Docker Desktop, and Docker Engine ≥20.10 on Linux; plain Linux is
+untested). Verify from
 inside the container:
 ```bash
-docker exec open-webui getent hosts host.docker.internal
-docker exec open-webui python3 -c "import urllib.request; print(urllib.request.urlopen('http://mem0:8765/api/v1/config/mem0/llm', timeout=5).read())"
+docker compose exec open-webui getent hosts host.docker.internal
+docker compose exec open-webui python3 -c "import urllib.request; print(urllib.request.urlopen('http://mem0:8765/api/v1/config/mem0/llm', timeout=5).read())"
 ```
 
 **Web search / page extraction returns `428 Precondition Required`.** The
-`playwright` container's version must exactly match the `playwright` pin in
-Open WebUI's own `requirements.txt` (currently `1.58.0`). Never bump one
-without checking the other.
+`playwright` container's version must exactly match the version
+bundled inside Open WebUI (currently `1.60.0`). Never bump one
+without checking the other; `bin/aetulla update` checks this for you.
 
 **Memory isn't recalled/stored in chat despite the backend working via
 curl.** Check the Mem0 filter function is toggled **on** in
@@ -207,11 +387,15 @@ curl.** Check the Mem0 filter function is toggled **on** in
 to disabled, and binding it to a model via `filterIds` does not implicitly
 enable it. This is a distinct step from the model binding.
 
+**Web search is off on a new install.** To turn it on, open `Admin Panel →
+Settings → Web Search`, enable it and choose DuckDuckGo (no extra service
+needed). The `RAG_WEB_SEARCH_*` variables do not turn it on: the pinned Open
+WebUI version does not read them.
+
 **SearXNG.** Permanently disabled in this Kit — a WSL2 bind-mount issue at
 the runc level that isn't worth re-fighting. Don't attempt to re-enable the
 commented-out block in `docker-compose.yml` without reading its comment
-first. DuckDuckGo (`duckduckgo`, no extra service) is the active web-search
-engine.
+first.
 
 **Open WebUI RAG/web-search settings don't match what's in `.env`.** These
 settings are DB-authoritative (`webui.db`) once configured via the UI — env
@@ -219,8 +403,8 @@ vars only seed first-boot defaults, they don't override an existing DB value.
 
 **`GET /api/v1/memories/?user_id=...` returns `Internal Server Error`.** This
 is a known bug in the upstream `mem0/openmemory-mcp` image itself
-(`routers/memories.py`'s `list_memories`), not something this Kit's patches
-touch or introduce: the endpoint outer-joins `App`/`Category` for filtering
+(`list_memories`). This Kit's patched copy of that file (`memories.py.patched`)
+only changes deletion, so the bug is still there: the endpoint outer-joins `App`/`Category` for filtering
 but never maps the join results onto the `app_name`/`categories` fields the
 `MemoryResponse` schema expects, so Pydantic serialization fails on every
 call. Writes (`POST /api/v1/memories/`) and Qdrant reads are unaffected —
@@ -232,8 +416,11 @@ this specific list/pagination endpoint is broken.
 `categories` as strings itself) rather than relying on the same broken
 auto-serialization, so it doesn't hit the bug:
 ```bash
-curl -sS -X POST http://localhost:8765/api/v1/memories/filter \
+USER_ID=$(grep -m1 '^MEM0_USER_ID=' .env | cut -d= -f2)
+USER_ID=${USER_ID:-default_user}
+curl -sS -X POST http://127.0.0.1:8765/api/v1/memories/filter \
   -H "Content-Type: application/json" \
-  -d '{"user_id":"default_user","page":1,"size":20}'
+  -d "{\"user_id\":\"$USER_ID\",\"page\":1,\"size\":20}"
 ```
-`scripts/test-mem0.sh` already uses this endpoint for its read-back step.
+`setup.sh` uses this endpoint for its
+own recall check.
