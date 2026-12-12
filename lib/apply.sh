@@ -362,19 +362,36 @@ apply_qdrant() { # apply_qdrant "1.13.6 1.14.1 ..." OLD
         # failure: restore the pre-step volume + previous image, verify, stop the whole upgrade
         warn "qdrant: restoring pre-step volume and $prev"
         save_ctr_logs mem0_store
-        docker stop "$(cn mem0_store)" >/dev/null 2>&1; qd_untar "$tgz" >>"$AET_LOG" 2>&1
-        lock_set QDRANT_VERSION "$prev"
-        dc up -d --no-deps --no-build mem0_store >>"$AET_LOG" 2>&1
-        local t=0; until qd_ready; do sleep 3; t=$((t+3)); [[ $t -ge 120 ]] && break; done
-        post=$(qd_state 2>/dev/null)
-        info "qdrant image now: $(ctr_image mem0_store)   counts: $(echo "$post" | sed 's/ vectors=.*//' | tr '\n' ';')"
-        [[ "$post" == "$pre" ]] && { hw_undo; AET_INFLIGHT=""; }
-        if [[ "$post" == "$pre" ]]; then ok "qdrant back on $prev (tar restored), collections identical to before"; res_add qdrant "$prev" "$step" "rolled back" "$reason"
-        else bad "qdrant NOT verified after restore — backup $BK ($tgz)"; res_add qdrant "$prev" "$step" "ROLLBACK FAILED" "$reason; backup $BK/$tgz"; fi
+        # every step is checked: "rolled back" is claimed only for a verified store
+        local why=""
+        docker stop "$(cn mem0_store)" >/dev/null 2>&1
+        lock_set QDRANT_VERSION "$prev" || why="could not write the lock"
+        if [[ -n "$why" ]]; then :
+        elif is_running mem0_store; then why="could not stop the store"
+        elif ! qd_untar "$tgz" >>"$AET_LOG" 2>&1; then why="unpacking $tgz failed"
+        elif ! dc up -d --no-deps --no-build mem0_store >>"$AET_LOG" 2>&1; then why="could not start $prev"
+        else
+            local t=0; until qd_ready; do sleep 3; t=$((t+3)); [[ $t -ge 120 ]] && break; done
+            if ! qd_ready; then why="$prev not ready after ${t}s"
+            elif ! post=$(qd_state 2>/dev/null); then why="cannot read the collections"
+            elif [[ "$post" != "$pre" ]]; then why="collections differ from before the upgrade"
+            fi
+            info "qdrant image now: $(ctr_image mem0_store)   counts: $(echo "$post" | sed 's/ vectors=.*//' | tr '\n' ';')"
+        fi
+        AET_APPLY_FAILED=1
+        if [[ -n "$why" ]]; then
+            docker stop "$(cn mem0_store)" >/dev/null 2>&1      # mem0 stays stopped too: never write to an unverified store
+            bad "qdrant NOT restored: $why — qdrant and mem0 left stopped. Volume backup: $BK/$tgz"
+            res_add qdrant "$prev" "$step" "ROLLBACK FAILED" "$reason; $why; backup $BK/$tgz"
+            return 1
+        fi
+        hw_undo; AET_INFLIGHT=""
+        ok "qdrant back on $prev (tar restored), collections identical to before"
+        res_add qdrant "$prev" "$step" "rolled back" "$reason"
         dc up -d --no-deps --no-build mem0 >>"$AET_LOG" 2>&1
         local HEALTH_FORCE_FAIL=
         if apply_health mem0; then ok "mem0 healthy again"; else bad "mem0 unhealthy after the qdrant restore (${FAILED[*]})"; fi
-        AET_APPLY_FAILED=1; return 1
+        return 1
     done
     dc up -d --no-deps mem0 >>"$AET_LOG" 2>&1
     if apply_health mem0 && [[ "$prev" == "${steps##* }" ]]; then

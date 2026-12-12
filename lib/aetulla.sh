@@ -251,12 +251,12 @@ backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) o
     # Qdrant is part of EVERY backup: while running, one API snapshot per collection (consistent, no
     # downtime) plus qdrant.state (collection / exact point count / vector config) so a restore can be
     # verified; a stopped store is tarred instead. The server-side snapshot is deleted once downloaded.
-    local coll q snap cl
-    coll=$(env_get "$AET_ROOT/.env" QDRANT_COLLECTION openmemory_default)
+    local q snap cl before
     q="http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)"
     if is_running mem0_store && curl -fsS -m 5 "$q/readyz" >/dev/null 2>&1; then
         mkdir -p "$BK/qdrant"
-        for cl in $(curl -fsS -m 10 "$q/collections" | python3 -I -c 'import sys,json;print(" ".join(c["name"] for c in json.load(sys.stdin)["result"]["collections"]))'); do
+        before=$(qd_state) || { bad "qdrant: cannot read collections"; return 1; }
+        for cl in $(printf '%s\n' "$before" | cut -d' ' -f1); do
             if snap=$(curl -fsS -m 300 -X POST "$q/collections/$cl/snapshots" | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["result"]["name"])') &&
                curl -fsS -m 600 -o "$BK/qdrant/$cl.snapshot" "$q/collections/$cl/snapshots/$snap"; then
                 curl -fsS -m 30 -X DELETE "$q/collections/$cl/snapshots/$snap" >/dev/null 2>&1
@@ -264,7 +264,9 @@ backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) o
                 bad "qdrant snapshot of collection '$cl' failed"; return 1
             fi
         done
-        qd_state > "$BK/qdrant.state" 2>/dev/null
+        # the state is the restore's yardstick: it must be readable and match what was there when the snapshots began
+        qd_state > "$BK/qdrant.state" && [[ "$(cat "$BK/qdrant.state")" == "$before" ]] ||
+            { bad "qdrant became unreadable or changed during the backup — run it again"; return 1; }
         echo "snapshot" > "$BK/qdrant.mode"
     elif vol_exists qdrant_data; then
         if docker run --rm --network none --user 0 --entrypoint sh -v "$(vol qdrant_data):/v:ro" -v "$BK:/out" "$helper" \
@@ -468,25 +470,78 @@ PY
     return $rc
 }
 
-restore_qdrant() { # restore_qdrant BK  — only needed when the Qdrant image changed
-    local bk=$1 mode helper coll
-    mode=$(cat "$bk/qdrant.mode" 2>/dev/null) || return 0
-    helper=$(helper_image)
-    if [[ "$mode" == tar ]]; then
-        docker run --rm --network none --user 0 --entrypoint sh -v "$(vol qdrant_data):/v" -v "$bk:/bk:ro" "$helper" \
-            -c 'find /v -mindepth 1 -delete && tar xzf /bk/qdrant_data.tgz -C /v'
-    elif [[ -d "$bk/qdrant" ]]; then          # one snapshot per collection
-        local f
-        for f in "$bk"/qdrant/*.snapshot; do
-            [[ -e "$f" ]] || continue
-            curl -fsS -m 600 -X POST -F "snapshot=@$f" \
-                "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)/collections/$(basename "$f" .snapshot)/snapshots/upload?priority=snapshot" >/dev/null || return 1
-        done
-    else                                      # older backups: the single QDRANT_COLLECTION snapshot
-        coll=$(env_get "$bk/meta.env" QDRANT_COLLECTION)
-        curl -fsS -m 300 -X POST -F "snapshot=@$bk/qdrant.snapshot" \
-            "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)/collections/$coll/snapshots/upload?priority=snapshot" >/dev/null
+# Qdrant restore (rollback). Every step is checked: a failure names what failed and reaches the exit code.
+qd_backup_usable() { # qd_backup_usable BK : refuse BEFORE anything is stopped or deleted
+    local bk=$1 c rest f
+    [[ -s "$bk/images.prev.yml" ]] || { bad "$bk has no images.prev.yml: not an update backup"; return 1; }
+    case $(cat "$bk/qdrant.mode" 2>/dev/null) in
+        tar) tar tzf "$bk/qdrant_data.tgz" >/dev/null 2>&1 || { bad "qdrant: qdrant_data.tgz is missing or unreadable"; return 1; } ;;
+        snapshot)
+            [[ -f "$bk/qdrant.state" ]] || { bad "qdrant: the backup has no qdrant.state"; return 1; }
+            while read -r c rest; do
+                [[ -s "$bk/qdrant/$c.snapshot" ]] || { bad "qdrant: no snapshot of collection '$c' in the backup"; return 1; }
+            done < "$bk/qdrant.state"
+            for f in "$bk"/qdrant/*.snapshot; do
+                [[ -e "$f" ]] || continue
+                c=$(basename "$f" .snapshot)
+                grep -q "^$c " "$bk/qdrant.state" || { bad "qdrant: collection '$c' is missing from qdrant.state"; return 1; }
+            done ;;
+        *) bad "qdrant: this backup holds no Qdrant data"; return 1 ;;
+    esac
+}
+
+QD_SPACE_MARGIN_KB=$((1024 * 1024))
+qd_space_ok() { # qd_space_ok BK : room for the safety copy (worst case: uncompressed) before anything is stopped
+    local bk=$1 used free
+    vol_exists qdrant_data || return 0
+    used=$(docker run --rm --network none --user 0 --entrypoint du -v "$(vol qdrant_data):/v:ro" "$(helper_image)" -sk /v | cut -f1)
+    free=$(df -Pk "$bk" | awk 'NR==2 {print $4}')
+    [[ $used =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]] || { bad "qdrant: cannot measure the data size or the free disk space"; return 1; }
+    (( free >= used + QD_SPACE_MARGIN_KB )) ||
+        { bad "qdrant: not enough disk space for the safety copy: need $(( (used + QD_SPACE_MARGIN_KB) / 1024 )) MB free for $bk, have $(( free / 1024 )) MB"; return 1; }
+}
+
+# Stack stopped on entry. On success Qdrant runs the backup's image (AET_OVERRIDES) with exactly the backup's data.
+# The storage is emptied first: an older Qdrant can not read storage a newer one has migrated. A copy is kept.
+restore_qdrant() { # restore_qdrant BK
+    local BK=$1 mode keep want have c rest code body now t=0    # BK is what qd_tar/qd_untar read
+    mode=$(cat "$BK/qdrant.mode")
+    ! is_running mem0_store || { bad "qdrant: still running — not touching its data"; return 1; }
+    if vol_exists qdrant_data; then
+        keep="qdrant_before_rollback-$(date +%Y%m%d-%H%M%S).tgz"
+        qd_tar "$keep" && tar tzf "$BK/$keep" >/dev/null 2>&1 ||
+            { bad "qdrant: could not save the current data first — nothing deleted"; return 1; }
     fi
+    if [[ $mode == tar ]]; then
+        qd_untar qdrant_data.tgz || { bad "qdrant: unpacking qdrant_data.tgz failed"; return 1; }
+    elif vol_exists qdrant_data; then
+        docker run --rm --network none --user 0 --entrypoint sh -v "$(vol qdrant_data):/v" "$(helper_image)" \
+            -c 'find /v -mindepth 1 -delete' || { bad "qdrant: could not empty the storage"; return 1; }
+    fi
+    dc up -d --no-deps --no-build mem0_store >/dev/null 2>&1 || { bad "qdrant: could not start the previous version"; return 1; }
+    until qd_ready; do
+        sleep 2; t=$((t + 2))
+        [[ $t -lt 120 ]] || { bad "qdrant: not ready after ${t}s"; return 1; }
+    done
+    want=$(env_get "$BK/meta.env" PREV_QDRANT_IMAGE); have=$(ctr_image mem0_store)
+    [[ -z "$want" || "$have" == "$want" ]] || { bad "qdrant: started $have, the backup was made with $want"; return 1; }
+    [[ $mode == snapshot ]] || return 0
+    body=$(mktemp)
+    while read -r c rest <&3; do
+        code=$(curl -sS -m 600 -o "$body" -w '%{http_code}' -X POST -F "snapshot=@$BK/qdrant/$c.snapshot" \
+            "$(qd_url)/collections/$c/snapshots/upload?priority=snapshot&wait=true") && [[ $code == 200 ]] ||
+            { bad "qdrant: restoring collection '$c' failed (HTTP ${code:-none}) $(head -c 300 "$body")"; rm -f "$body"; return 1; }
+    done 3< "$BK/qdrant.state"
+    rm -f "$body"
+    now=$(qd_state) || { bad "qdrant: cannot read collections after the restore"; return 1; }
+    if [[ "$now" != "$(cat "$BK/qdrant.state")" ]]; then
+        while read -r c rest <&3; do
+            have=$(printf '%s\n' "$now" | grep "^$c " || echo "$c missing")
+            [[ "$have" == "$c $rest" ]] || bad "qdrant: collection '$c' differs — backup: $rest  now: ${have#* }"
+        done 3< "$BK/qdrant.state"
+        bad "qdrant: restored collections do not match the backup"; return 1
+    fi
+    info "qdrant restored and verified: $(sed 's/ vectors=.*//' "$BK/qdrant.state" | tr '\n' ';')"
 }
 
 # --- health checks (READ-ONLY) -------------------------------------------
@@ -691,20 +746,30 @@ n8n_recover() {
 }
 
 # --- rollback ---------------------------------------------------------------
-do_rollback() { # do_rollback BK [full]
-    local bk=$1 full=${2:-} pw legacy
+do_rollback() { # do_rollback BK
+    local bk=$1 pw legacy=
     local HEALTH_FORCE_FAIL=          # a forced failure must not poison the rollback's own checks
     echo; warn "ROLLBACK from $bk"
-    docker stop $(cns "${CORE_SERVICES[@]}") >/dev/null 2>&1
+    { qd_backup_usable "$bk" && qd_space_ok "$bk"; } || { bad "rollback not started, nothing was restored. Backup: $bk"; return 1; }
+    local s running=()
+    for s in "${CORE_SERVICES[@]}"; do is_running "$s" && running+=("$(cn "$s")"); done
+    if (( ${#running[@]} )) && ! docker stop "${running[@]}" >/dev/null 2>&1; then
+        docker start "${running[@]}" >/dev/null 2>&1 || warn "could not restart every container: check 'docker ps'"
+        bad "could not stop the stack — nothing was restored. Backup: $bk"
+        return 1
+    fi
     restore_data "$bk" || { bad "data restore FAILED — stack left stopped. Backup: $bk"; return 1; }
-    if [[ -n "$full" || "$(env_get "$bk/meta.env" PREV_QDRANT_IMAGE)" != "$(compose_image mem0_store)" ]]; then
-        restore_qdrant "$bk" && info "qdrant restored"
+    AET_OVERRIDES=("$bk/images.prev.yml")      # pins the exact images that were running before
+    if ! restore_qdrant "$bk"; then
+        docker stop "$(cn mem0_store)" >/dev/null 2>&1
+        AET_OVERRIDES=()
+        bad "Qdrant restore FAILED — stack left stopped (do not run 'aetulla up'). Retry: bin/aetulla rollback $bk"
+        return 1
     fi
     restore_local_images "$bk"
     if [[ "$(env_get "$bk/meta.env" GIT_MODE)" == release ]]; then
         git -C "$AET_ROOT" checkout --quiet "$(env_get "$bk/meta.env" PREV_GIT_REF)" && info "git: back to previous release"
     fi
-    AET_OVERRIDES=("$bk/images.prev.yml")      # pins the exact images that were running before
     # Backups of a legacy install carry the registry Playwright image, whose version lived in an
     # `npx -y playwright@X` run command: restore that command too (one-time migration shim).
     pw=$(sed -n 's|^    image: mcr.microsoft.com/playwright:v\([0-9.]*\)-noble$|\1|p' "$bk/images.prev.yml")
@@ -879,7 +944,7 @@ cmd_rollback() {
     [[ -d "$bk" ]] || die "no backup found (looked in $AET_BACKUP_ROOT)"
     # the lockfile that matches those images: compose must resolve the SAME versions as the pinned images
     if [[ -f "$bk/versions.prev.lock" ]]; then AET_LOCKFILE="$bk/versions.prev.lock"; fi
-    if do_rollback "$bk" full; then
+    if do_rollback "$bk"; then
         if [[ -f "$bk/versions.prev.lock" ]]; then
             if [[ "$(basename "$(cat "$bk/versions.prev.lock.src" 2>/dev/null)")" == resolved.lock ]]; then cp "$bk/versions.prev.lock" "$AET_LOCK_RESOLVED"; else rm -f "$AET_LOCK_RESOLVED"; fi
         fi

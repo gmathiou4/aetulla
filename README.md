@@ -226,7 +226,11 @@ models except the embedding model (skip that with `--no-models`). An update:
    separate Docker volume.
 
 `bin/aetulla rollback` restores the newest update backup by hand, including
-its data: anything written since that backup is lost. The Ollama program itself
+its data: anything written since that backup is lost. It first checks the backup
+and the free disk space, and changes nothing if that fails. If a database or a Qdrant
+collection cannot be restored and checked, the rollback exits with an error and
+leaves the stack stopped: fix the cause and run the command it prints. A copy of
+the replaced Qdrant data is kept in the backup folder. The Ollama program itself
 is left alone unless you pass `--with-ollama` (Linux with systemd only).
 
 **Chat probe.** `status` and `update` finish by sending one short message
