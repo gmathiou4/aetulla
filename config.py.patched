@@ -1,3 +1,11 @@
+# Modified copy of openmemory/api/app/routers/config.py from OpenMemory (https://github.com/mem0ai/mem0),
+# taken from the mem0/openmemory-mcp image pinned in versions.lock.
+# Licensed under the Apache License, Version 2.0: see LICENSE and NOTICE.
+#
+# Modified by Aetulla (2026):
+# - /config defaults use local Ollama (or the local gateway) instead of OpenAI.
+# - Added the openai_base_url field to the LLM settings.
+# - Trailing whitespace removed.
 import os
 import json
 from typing import Dict, Any, Optional

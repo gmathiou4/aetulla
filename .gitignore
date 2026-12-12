@@ -3,6 +3,7 @@
 !/.gitignore
 !/README.md
 !/LICENSE
+!/NOTICE
 !/.env.example
 !/setup.sh
 !/docker-compose.yml

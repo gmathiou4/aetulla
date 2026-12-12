@@ -1,3 +1,11 @@
+# Modified copy of openmemory/api/app/utils/memory.py from OpenMemory (https://github.com/mem0ai/mem0),
+# taken from the mem0/openmemory-mcp image pinned in versions.lock.
+# Licensed under the Apache License, Version 2.0: see LICENSE and NOTICE.
+#
+# Modified by Aetulla (2026):
+# - LLM and embedder default to local Ollama (or the local gateway) instead of OpenAI.
+# - Vector store settings and model names are read from the environment.
+# - A rule about negations is added to Mem0's default fact-extraction prompt.
 """
 Memory client utilities for OpenMemory.
 

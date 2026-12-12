@@ -1,3 +1,10 @@
+# Contains two lines of the mem0ai library (https://github.com/mem0ai/mem0), which this script
+# replaces when the mem0 image is built. Licensed under the Apache License, Version 2.0:
+# see LICENSE and NOTICE.
+#
+# Modified by Aetulla (2026):
+# - A model that is already local is not pulled again.
+# - Direct Ollama chat calls send think:false.
 """Applied at image build (Dockerfile.mem0) to mem0's Ollama provider. Fails the build if upstream no longer matches.
 
 1. _ensure_model_exists (llm + embedder) compared model.get("name"), which ollama-py >= 0.4 does not set, so EVERY

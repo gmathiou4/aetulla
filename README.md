@@ -15,8 +15,9 @@ after that.
 ## Aetulla in plain words
 
 Aetulla is a private AI assistant that runs on your own computer. You chat with
-it in your web browser, and your conversations stay on your machine. It is free,
-and its code is public.
+it in your web browser, and your conversations stay on your machine. It is free
+and open source (Apache-2.0). Some programs it uses have their own terms: see
+[Third-party components](#third-party-components).
 
 **What it can do**
 
@@ -428,3 +429,48 @@ curl -sS -X POST http://127.0.0.1:8765/api/v1/memories/filter \
 ```
 `setup.sh` uses this endpoint for its
 own recall check.
+
+## Third-party components
+
+These are downloaded when you install or run Aetulla. They are not part of this
+repository and keep their own licenses, checked at the versions pinned here
+(Ollama, which you install yourself: 0.40.21).
+
+| Component | What it does here | License |
+|---|---|---|
+| Open WebUI | chat interface | [Open WebUI License](https://github.com/open-webui/open-webui/blob/v0.13.5/LICENSE) (not OSI-approved) |
+| n8n | workflow automation | [Sustainable Use License](https://github.com/n8n-io/n8n/blob/n8n%402.49.8/LICENSE.md) (not OSI-approved); `.ee` files: [Enterprise License](https://github.com/n8n-io/n8n/blob/n8n%402.49.8/LICENSE_EE.md) |
+| OpenMemory, mem0ai | long-term memory | [Apache-2.0](https://github.com/mem0ai/mem0/blob/v0.1.108/LICENSE) |
+| Qdrant | vector store | [Apache-2.0](https://github.com/qdrant/qdrant/blob/v1.20.2/LICENSE) |
+| Ollama (you install it) | runs the models | [MIT](https://github.com/ollama/ollama/blob/v0.40.21/LICENSE) |
+| LiteLLM (optional) | model gateway | [MIT, except its enterprise directory](https://github.com/BerriAI/litellm/blob/v1.111.1/LICENSE) |
+| Playwright | headless browser | [Apache-2.0](https://github.com/microsoft/playwright/blob/v1.60.0/LICENSE); bundled browsers have their own |
+| Trafilatura | web page text extraction | [Apache-2.0](https://github.com/adbar/trafilatura/blob/v2.0.0/LICENSE) |
+| curl image | keeps the model warm | [curl](https://github.com/curl/curl/blob/curl-8_23_0/COPYING); image files [MIT](https://github.com/curl/curl-container/blob/8.23.0/LICENSE) |
+| Python base image | web-extractor and voice | [PSF](https://github.com/python/cpython/blob/v3.12.16/LICENSE); Debian packages have their own |
+| faster-whisper, CTranslate2 (voice) | speech-to-text | [MIT](https://github.com/SYSTRAN/faster-whisper/blob/v1.2.1/LICENSE), [MIT](https://github.com/OpenNMT/CTranslate2/blob/v4.8.3/LICENSE) |
+| PyAV with FFmpeg (voice) | audio decoding | [BSD](https://github.com/PyAV-Org/PyAV/blob/v16.0.1/LICENSE.txt); the package bundles x264 and x265 (**GPL**) |
+| NVIDIA CUDA (voice) | GPU speech-to-text | NVIDIA proprietary: [cuBLAS](https://pypi.org/project/nvidia-cublas-cu12/12.9.2.10/), [cuDNN](https://pypi.org/project/nvidia-cudnn-cu12/9.27.0.42/) |
+| Piper `piper-tts` (voice) | text-to-speech | [**GPL-3.0**-or-later](https://github.com/OHF-Voice/piper1-gpl/blob/v1.8.0/COPYING) |
+
+Before you use Aetulla for more than yourself, read these:
+
+- **n8n** allows internal business use and personal or non-commercial use. You
+  may only pass it on to others free of charge and for non-commercial purposes.
+- **Open WebUI** forbids removing or changing its branding (condition 4 of its
+  license) unless you have 50 users or fewer in a 30-day period, written
+  permission, or an enterprise license.
+- **Default voices are non-commercial.** The Greek default
+  [`el_GR-joy-medium`](https://huggingface.co/rhasspy/piper-voices/blob/5041a7a49ae5b3a0f30e6837769eb03fdbb231bd/el/el_GR/joy/medium/MODEL_CARD) is CC BY-NC 4.0.
+  The English default
+  [`en_US-lessac-medium`](https://huggingface.co/rhasspy/piper-voices/blob/5041a7a49ae5b3a0f30e6837769eb03fdbb231bd/en/en_US/lessac/medium/MODEL_CARD) is trained
+  on data under a [research license](https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html)
+  that excludes commercial use.
+- **GPL code in the voice images.** If you redistribute a built `stt` or `tts`
+  image, GPL obligations apply.
+
+## License
+
+Aetulla is licensed under the [Apache License 2.0](LICENSE); see [NOTICE](NOTICE).
+The `*.patched` files are modified copies of OpenMemory source files, also under
+Apache-2.0.

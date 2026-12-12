@@ -1,3 +1,10 @@
+# Modified copy of openmemory/api/app/utils/categorization.py from OpenMemory (https://github.com/mem0ai/mem0),
+# taken from the mem0/openmemory-mcp image pinned in versions.lock.
+# Licensed under the Apache License, Version 2.0: see LICENSE and NOTICE.
+#
+# Modified by Aetulla (2026):
+# - Categorizes with the local model or the local gateway instead of OpenAI gpt-4o-mini.
+# - Parses the model's JSON answer itself instead of using OpenAI structured output.
 """
 Category extraction for OpenMemory memories.
 
