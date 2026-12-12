@@ -362,7 +362,7 @@ Already off inside the Open WebUI image, so not repeated: `SCARF_NO_ANALYTICS`, 
 bin/egress-check.sh --minutes 30
 ```
 
-It takes a verified backup, starts a packet capture on the Docker VM's network, recreates the running stack under capture,
+It takes a verified backup, starts a packet capture on the Docker VM's network, recreates the running stack under capture (on the installed versions, with the same downgrade guards as `bin/aetulla up`),
 drives chats (one that writes a memory, then a recall question), an n8n page and a headless browser load of Open WebUI and
 n8n, then prints every DNS name and outbound connection made by a container, classified as telemetry / update-check / model-download / infra / other. Traffic that comes from Docker Desktop itself is listed separately and does not count.
 Exit code 0 means zero telemetry, zero update checks and nothing unexplained; 1 means findings; 2 means the check could not run.

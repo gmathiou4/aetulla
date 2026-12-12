@@ -84,7 +84,8 @@ docker run --rm --entrypoint nslookup "$NETSHOOT" egress-control.invalid >/dev/n
 
 # ---- 2. recreate the stack under capture ---------------------------------------------------------------------------------
 say "recreating: ${SERVICES[*]}"
-up() { docker compose up -d --force-recreate --no-deps "${SERVICES[@]}" 2>&1; }
+# via bin/aetulla: the installed versions (resolved.lock) and its downgrade guards, never the compose defaults
+up() { bin/aetulla up --recreate "${SERVICES[@]}" 2>&1; }
 if ! out=$(up); then
     if grep -q 'ports are not available' <<<"$out"; then say "port race (Y-9): retrying once"; sleep 5; out=$(up) || { echo "$out" >&2; die "recreate failed twice"; }
     else echo "$out" >&2; die "recreate failed"; fi

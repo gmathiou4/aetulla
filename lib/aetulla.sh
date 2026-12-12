@@ -923,12 +923,20 @@ hw_check() { # die if the effective lock is older than a version that already mi
 }
 
 # Start the core services with the effective lock (named services only, never a bare `compose up`).
+# `--recreate SERVICE...` (egress-check) force-recreates exactly those, behind the same lock and guards.
 cmd_up() {
+    local recreate=0
+    case "${1:-}" in
+        "") ;;
+        --recreate) recreate=1; shift; [[ $# -gt 0 ]] || die "usage: aetulla up --recreate SERVICE..." ;;
+        *) die "usage: aetulla up [--recreate SERVICE...]" ;;
+    esac
     preflight_light
     use_effective_lock
     hw_check
     ctr_check
-    dc up -d "${CORE_SERVICES[@]}" && dc ps
+    if (( recreate )); then dc up -d --force-recreate --no-deps "$@"
+    else dc up -d "${CORE_SERVICES[@]}" && dc ps; fi
 }
 
 # update on a stopped stack (reboot, `docker system prune`): bring it up on the locked versions first and require it
