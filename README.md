@@ -115,11 +115,15 @@ failed because the 3B model extracted no fact from the installer's test
 sentence. In that case `setup.sh` ends with "finished with errors" although
 the stack is running; step 3 below checks memory by hand.
 
-**Re-running `setup.sh`** rewrites `.env` from the template and keeps the old
-file as `.env.bak.<timestamp>`. It also generates a new `N8N_ENCRYPTION_KEY`,
-which does not match an existing n8n volume: afterwards, copy the old key back
-into `.env` and run `bin/aetulla up`. To just start an installed stack, use
-`bin/aetulla up` and skip `setup.sh`.
+**Re-running `setup.sh`** keeps your `N8N_ENCRYPTION_KEY`, memory username and
+instance settings (project name, ports, chat model). It asks for the timezone
+again, detects the Ollama URL again, and rewrites the rest of `.env` from the
+template, so **other edits you made there are lost**. The old file is kept as
+`.env.bak.<timestamp>`. If `.env` itself is missing, a new key is generated and
+n8n cannot use its existing data: restore `.env` first. To just start an
+installed stack, use `bin/aetulla up` and skip `setup.sh`. After
+`bin/aetulla update`, don't re-run setup.sh: it starts the versions pinned in
+this repo, which can be older than your updated data. Use `bin/aetulla up`.
 
 ## Port map
 

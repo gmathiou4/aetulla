@@ -77,12 +77,20 @@ ok "OLLAMA_BASE_URL=${OLLAMA_BASE_URL}"
 
 echo ""
 echo "=== [2/6] Writing .env ==="
+# n8n encrypts saved credentials with this key and keeps it in its volume, so a re-run must reuse it.
+# Read it BEFORE .env.example replaces .env.
+N8N_KEY=$(prev N8N_ENCRYPTION_KEY)
 if [[ -f .env ]]; then
     warn ".env already exists, backing up to .env.bak.$(date +%s)"
     cp .env ".env.bak.$(date +%s)"
 fi
 cp .env.example .env
-N8N_KEY=$(openssl rand -hex 32)
+if [[ -n "$N8N_KEY" ]]; then
+    ok "kept existing N8N_ENCRYPTION_KEY"
+else
+    N8N_KEY=$(openssl rand -hex 32)
+    ok "generated new N8N_ENCRYPTION_KEY"
+fi
 # Values are passed via the environment, never string-interpolated into the
 # Python source, and matched by plain prefix (no regex, no sed delimiter) —
 # a username/timezone containing '#', '/', or any other sed/regex
