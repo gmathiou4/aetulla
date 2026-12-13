@@ -549,7 +549,7 @@ update_apply_latest() {
         apply_component stt stt build-only "STT_BASE_DIGEST=$T_STT" "$(disp "$old_stt")" "$(disp "$T_STT")"
     fi
     # 4 n8n (direct jump; the backup above is the safety net)
-    want n8n && [[ -n $T_N8N && $T_N8N != "$c_n8n" ]] && apply_component n8n n8n pull "N8N_VERSION=$T_N8N" "$c_n8n" "$T_N8N"
+    (( N8N_ON )) && want n8n && [[ -n $T_N8N && $T_N8N != "$c_n8n" ]] && apply_component n8n n8n pull "N8N_VERSION=$T_N8N" "$c_n8n" "$T_N8N"
     # 4b LiteLLM gateway (OPTIONAL: only while its container runs)
     apply_litellm_if_installed "$c_ll" "$d_ll"
     # 5 Open WebUI: pre-check + REQUIRED filter-recall; failure restores its image AND its DB

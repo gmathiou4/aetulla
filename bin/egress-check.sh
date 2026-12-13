@@ -44,6 +44,10 @@ KEY_FILE=${AETULLA_OWUI_KEY_FILE:-$STATE/owui-api-key}
 MODEL=$(env_get AETULLA_CHAT_MODEL qwen-25-memory)
 WEBUI_PORT=$(env_get OPEN_WEBUI_PORT 3000)
 N8N_PORT=$(env_get N8N_PORT 5678)
+# shellcheck disable=SC1091
+source "$ROOT/lib/profiles.sh"
+PROJECT=${COMPOSE_PROJECT_NAME:-$(env_get COMPOSE_PROJECT_NAME "$(basename "$ROOT" | tr '[:upper:]' '[:lower:]')")}
+N8N_ON=0; if n8n_enabled "$ROOT/.env" "$PROJECT"; then N8N_ON=1; fi
 MEM0_PORT=$(env_get MEM0_PORT 8765)
 QDRANT_PORT=$(env_get QDRANT_HTTP_PORT 6333)
 COLLECTION=$(env_get QDRANT_COLLECTION openmemory_default)
@@ -66,8 +70,10 @@ tail -n1 "$WORK/backup.log"
 docker image inspect "$NETSHOOT" >/dev/null 2>&1 || { say "pulling $NETSHOOT"; docker pull -q "$NETSHOOT" >/dev/null; }
 
 # ---- services to recreate: the running ones, never the GPU voice profile ---------------------------------------------------
+SKIP='stt|tts'
+if (( ! N8N_ON )); then SKIP="$SKIP|n8n"; say "n8n: disabled — not started, not exercised"; fi
 SERVICES=()   # read loop, not mapfile: macOS ships bash 3.2
-while IFS= read -r s; do SERVICES+=("$s"); done < <(docker compose ps --services --filter status=running | grep -vxE 'stt|tts' || true)
+while IFS= read -r s; do SERVICES+=("$s"); done < <(docker compose ps --services --filter status=running | grep -vxE "$SKIP" || true)
 [[ ${#SERVICES[@]} -gt 0 ]] || die "no stack is running (start it with bin/aetulla up)"
 
 # ---- 1. capture -------------------------------------------------------------------------------------------------------------
@@ -92,7 +98,8 @@ if ! out=$(up); then
     else echo "$out" >&2; die "recreate failed"; fi
 fi
 http200() { python3 -I -c 'import sys,urllib.request;sys.exit(0 if urllib.request.urlopen(sys.argv[1],timeout=5).status==200 else 1)' "$1" 2>/dev/null; }
-for _ in $(seq 1 90); do http200 "http://127.0.0.1:$WEBUI_PORT/health" && http200 "http://127.0.0.1:$N8N_PORT/healthz" && break; sleep 5; done
+n8n_up() { (( ! N8N_ON )) || http200 "http://127.0.0.1:$N8N_PORT/healthz"; }
+for _ in $(seq 1 90); do http200 "http://127.0.0.1:$WEBUI_PORT/health" && n8n_up && break; sleep 5; done
 http200 "http://127.0.0.1:$WEBUI_PORT/health" || die "Open WebUI did not come back in 450 s"
 
 # ---- 2b. health gate: a stack that did not come up healthy proves nothing ---------------------------------------------------
@@ -130,7 +137,8 @@ PY
 browser() { # the stack's own playwright service, driven from the web-extractor container (it has the matching client): no new dependency
     local cid; cid=$(docker compose ps -q web-extractor)
     [[ -n $cid ]] || { echo "BROWSER: web-extractor not running"; return 1; }
-    docker exec -i "$cid" python3 - "http://open-webui:8080" "http://n8n:5678" <<'PY'
+    local urls=("http://open-webui:8080"); if (( N8N_ON )); then urls+=("http://n8n:5678"); fi
+    docker exec -i "$cid" python3 - "${urls[@]}" <<'PY'
 import asyncio, sys
 from urllib.parse import urlsplit
 from playwright.async_api import async_playwright
@@ -155,7 +163,7 @@ cycle() { # one traffic cycle; returns non-zero if any part failed
     local rc=0 n=$1
     say "cycle $n: chat that creates a memory"
     chat "Please remember this fact: my egress check codeword is $TOKEN, and I like short answers." || rc=1
-    http200 "http://127.0.0.1:$N8N_PORT/" && echo "n8n GET: 200" || { echo "n8n GET: FAILED"; rc=1; }
+    if (( N8N_ON )); then http200 "http://127.0.0.1:$N8N_PORT/" && echo "n8n GET: 200" || { echo "n8n GET: FAILED"; rc=1; }; fi
     sleep 25      # the memory write runs after the reply (extraction through the gateway)
     say "cycle $n: recall question"
     chat "What is my egress check codeword? Answer in one line." || rc=1

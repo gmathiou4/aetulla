@@ -34,20 +34,29 @@ AET_BACKUP_ROOT="${AETULLA_BACKUP_DIR:-$(env_get "$AET_ROOT/.env" AETULLA_BACKUP
 AET_BACKUP_ROOT="${AET_BACKUP_ROOT/#\~/$HOME}"
 AET_BACKUP_KEEP="${AETULLA_BACKUP_KEEP:-$(env_get "$AET_ROOT/.env" AETULLA_BACKUP_KEEP 3)}"
 AET_MIN_FREE_KB=$((6 * 1024 * 1024))     # images (~4 GB) + a copy of the DBs
-# Everything `up` and `update` touch. voice-profile services (stt, tts) are not here on purpose.
-CORE_SERVICES=(mem0_store ollama-keepalive playwright web-extractor mem0 open-webui n8n)
-VERSIONED_SERVICES=(open-webui n8n mem0_store ollama-keepalive)   # image comes from a registry
-# OPTIONAL services: managed (status, health, `update --channel latest`) ONLY while their container exists and runs; never started or required by `up`, `ensure_stack_up`,
+# shellcheck disable=SC1091
+source "$AET_ROOT/lib/profiles.sh"
+# CORE_SERVICES = everything `up` and `update` touch. voice-profile services (stt, tts) are not here on purpose.
+# VERSIONED_SERVICES = the ones whose image comes from a registry.
+# OPTIONAL_SERVICES: managed (status, health, `update --channel latest`) ONLY while their container exists and runs; never started or required by `up`, `ensure_stack_up`,
 # rollback or versions_match_running. litellm moves into CORE_SERVICES + VERSIONED_SERVICES at the Mem0 switch (docs/model-study-2026-11/proposal/update-litellm.md).
-OPTIONAL_SERVICES=()
 # litellm is CORE exactly when the user has opted in by setting LITELLM_MASTER_KEY in .env (this machine: always). The public kit's aliases name models only the owner has, so without
 # the opt-in the gateway must neither be started by `aetulla up` nor required by health/rollback; with it, it is part of the stack like any other service. Listed BEFORE mem0.
-if [[ -n "$(env_get "$AET_ROOT/.env" LITELLM_MASTER_KEY)" ]]; then
-    CORE_SERVICES=(mem0_store ollama-keepalive litellm playwright web-extractor mem0 open-webui n8n)
-    VERSIONED_SERVICES+=(litellm)
-else
-    OPTIONAL_SERVICES=(litellm)
-fi
+# n8n is CORE exactly when its profile is on (lib/profiles.sh); otherwise it is never named to compose, so never started.
+set_services() {
+    CORE_SERVICES=(mem0_store ollama-keepalive)
+    VERSIONED_SERVICES=(open-webui mem0_store ollama-keepalive)
+    OPTIONAL_SERVICES=()
+    if [[ -n "$(env_get "$AET_ROOT/.env" LITELLM_MASTER_KEY)" ]]; then
+        CORE_SERVICES+=(litellm); VERSIONED_SERVICES+=(litellm)
+    else
+        OPTIONAL_SERVICES=(litellm)
+    fi
+    CORE_SERVICES+=(playwright web-extractor mem0 open-webui)
+    N8N_ON=0
+    if n8n_enabled "$AET_ROOT/.env" "$AET_PROJECT"; then N8N_ON=1; CORE_SERVICES+=(n8n); VERSIONED_SERVICES+=(n8n); fi
+}
+set_services
 LOCAL_BUILDS=(mem0 web-extractor playwright)                      # image built here from this repo
 
 if [[ -t 1 ]]; then C_R=$'\033[0;31m'; C_G=$'\033[0;32m'; C_Y=$'\033[1;33m'; C_0=$'\033[0m'; else C_R=; C_G=; C_Y=; C_0=; fi
@@ -79,7 +88,8 @@ latest_backup() { find "$AET_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name 
 
 # --- version bookkeeping: the compose file is the source of truth --------------
 # Resolved compose model as JSON. Only ever piped into extractors; it contains secrets.
-cfg_json() { dc --profile voice config --format json 2>/dev/null; }   # --profile voice: list stt/tts too (never starts them)
+# --profile replaces COMPOSE_PROFILES, so every optional profile is listed here. This only lists services, it starts nothing.
+cfg_json() { dc --profile voice --profile n8n config --format json 2>/dev/null; }
 compose_image() { # compose_image SERVICE -> image reference the tree wants
     cfg_json | S="$1" python3 -I -c 'import json,os,sys;print(json.load(sys.stdin)["services"][os.environ["S"]].get("image",""))'
 }
@@ -261,7 +271,8 @@ backup_dbs() { # backup_dbs DIR ["webui mem0 n8n"]  (empty list = whatever exist
     done
     vol_exists open-webui_data && mounts+=(-v "$(vol open-webui_data):/v/webui")
     vol_exists mem0_data       && mounts+=(-v "$(vol mem0_data):/v/mem0")
-    vol_exists n8n_data        && mounts+=(-v "$(vol n8n_data):/v/n8n")
+    # a disabled n8n is skipped; `backup n8n` by name still copies its data (nothing is started)
+    if (( N8N_ON )) || [[ " $only " == *" n8n "* ]]; then vol_exists n8n_data && mounts+=(-v "$(vol n8n_data):/v/n8n"); fi
     # Always the sqlite3 backup API (lib/dbfp.py): one self-contained file per DB, no WAL.
     # Running service => backed up through its live file; stopped => from a private copy.
     docker run --rm -i --network none --user 0 --entrypoint python3 "${mounts[@]}" -v "$BK:/out" \
@@ -437,7 +448,8 @@ cmd_backup() {
     local targets=() dbs=() t dir
     case "${1:-}" in
         webui|mem0|qdrant|n8n) targets=("$1") ;;
-        all) targets=(webui mem0 qdrant n8n) ;;
+        all) targets=(webui mem0 qdrant)
+             if (( N8N_ON )); then targets+=(n8n); else info "n8n: disabled — skipped (bin/aetulla backup n8n copies its data anyway)"; fi ;;
         *) echo "usage: aetulla backup <webui|mem0|qdrant|n8n|all>"; return 2 ;;
     esac
     [[ $# -eq 1 ]] || { echo "usage: aetulla backup <webui|mem0|qdrant|n8n|all>"; return 2; }
@@ -472,9 +484,9 @@ restore_data() { # restore_data BK  (stack must be stopped). Hard gate: logical 
     helper=$(helper_image)
     vol_exists open-webui_data && mounts+=(-v "$(vol open-webui_data):/v/webui")
     vol_exists mem0_data       && mounts+=(-v "$(vol mem0_data):/v/mem0")
-    vol_exists n8n_data        && mounts+=(-v "$(vol n8n_data):/v/n8n")
+    (( N8N_ON )) && vol_exists n8n_data && mounts+=(-v "$(vol n8n_data):/v/n8n")
     docker run --rm -i --network none --user 0 --entrypoint python3 "${mounts[@]}" -v "$bk:/bk:ro" \
-        -v "$AET_ROOT/lib/dbfp.py:/lib/dbfp.py:ro" -e PYTHONPATH=/lib -e ONLY="${RESTORE_ONLY:-}" "$helper" - <<'PY'
+        -v "$AET_ROOT/lib/dbfp.py:/lib/dbfp.py:ro" -e PYTHONPATH=/lib -e ONLY="${RESTORE_ONLY:-}" -e N8N_ON="$N8N_ON" "$helper" - <<'PY'
 import os, json, shutil, tarfile
 import dbfp
 man = json.load(open("/bk/manifest.json"))
@@ -483,6 +495,8 @@ only = set(filter(None, os.environ.get("ONLY", "").split(",")))   # RESTORE_ONLY
 rc = 0
 for name, v in man.items():
     if name not in dest or (only and name not in only): continue
+    if name == "n8n" and os.environ["N8N_ON"] != "1":
+        print("    n8n: disabled — its data is left as it is"); continue
     d = dest[name]
     def drop_journals():
         for sfx in ("-wal", "-shm"):                  # stale journals from the failed run
@@ -500,7 +514,7 @@ if os.path.exists("/bk/webui-files.tgz") and (not only or "webui" in only):
     with tarfile.open("/bk/webui-files.tgz") as t: t.extractall("/v/webui")
     for sub in ("uploads", "vector_db"):
         if os.path.exists(f"/v/webui/{sub}.aside"): shutil.rmtree(f"/v/webui/{sub}.aside")
-if os.path.exists("/bk/n8n-files.tgz") and (not only or "n8n" in only):
+if os.path.exists("/bk/n8n-files.tgz") and os.environ["N8N_ON"] == "1" and (not only or "n8n" in only):
     print("    n8n files restored: " + ", ".join(dbfp.restore_files("/bk/n8n-files.tgz", "/v/n8n")))
 raise SystemExit(rc)
 PY
@@ -514,17 +528,17 @@ verify_after_health() { # verify_after_health BK
     helper=$(helper_image)
     vol_exists open-webui_data && mounts+=(-v "$(vol open-webui_data):/v/webui:ro")
     vol_exists mem0_data       && mounts+=(-v "$(vol mem0_data):/v/mem0:ro")
-    vol_exists n8n_data        && mounts+=(-v "$(vol n8n_data):/v/n8n:ro")
+    (( N8N_ON )) && vol_exists n8n_data && mounts+=(-v "$(vol n8n_data):/v/n8n:ro")
     for i in 1 2 3; do      # a copy taken while a service writes can be torn: retry before failing
         docker run --rm -i --network none --user 0 --entrypoint python3 "${mounts[@]}" -v "$bk:/bk:ro" \
-            -v "$AET_ROOT/lib/dbfp.py:/lib/dbfp.py:ro" -e PYTHONPATH=/lib "$helper" - <<'PY'
-import json
+            -v "$AET_ROOT/lib/dbfp.py:/lib/dbfp.py:ro" -e PYTHONPATH=/lib -e N8N_ON="$N8N_ON" "$helper" - <<'PY'
+import json, os
 import dbfp
 man = json.load(open("/bk/manifest.json"))
 live = {"webui": "/v/webui/webui.db", "mem0": "/v/mem0/openmemory.db", "n8n": "/v/n8n/database.sqlite"}
 rc = 0
 for name, v in man.items():
-    if name not in live: continue
+    if name not in live or (name == "n8n" and os.environ["N8N_ON"] != "1"): continue
     problems, changed, fp = dbfp.check_after_healthy(live[name], v)
     rc |= bool(problems)
     print(f"    {name}.db: integrity {fp['integrity']}, schema {fp['version']} (backup {v['version']}), "
@@ -748,7 +762,8 @@ health_all() { # sets FAILED
     wait_for ollama-keepalive 20  is_running ollama-keepalive
     [[ " ${CORE_SERVICES[*]} " == *" litellm "* ]] && wait_for litellm 60 hc_litellm
     wait_for open-webui      240  hc_openwebui
-    wait_for n8n             120  http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" N8N_PORT 5678)/healthz"
+    if (( N8N_ON )); then wait_for n8n 120 http200 "$(n8n_url)/healthz"
+    else info "n8n: disabled (optional; turn on with bin/aetulla enable n8n)"; fi
     wait_for mem0-filter      30  hc_filter
     wait_for memory-recall    90  hc_recall
     health_optional
@@ -979,6 +994,7 @@ ctr_check() {
     local pair c k have eff
     for pair in open-webui:OPENWEBUI_VERSION n8n:N8N_VERSION mem0_store:QDRANT_VERSION; do
         c=${pair%%:*}; k=${pair#*:}
+        [[ $c != n8n ]] || (( N8N_ON )) || continue
         have=$(ctr_image "$c"); [[ -n "$have" ]] || continue
         have=$(tag_of "$have"); eff=$(lock_val_eff "$k")
         if [[ -n "$eff" ]] && ver_lt "$eff" "$have"; then
@@ -997,6 +1013,43 @@ hw_check() { # die if the effective lock is older than a version that already mi
     done
 }
 
+n8n_url() { echo "http://127.0.0.1:$(env_get "$AET_ROOT/.env" N8N_PORT 5678)"; }
+n8n_owner_warning() { warn "open $(n8n_url) NOW and create the owner account: until then any website you visit could claim this n8n"; }
+# Make .env and the containers agree with the n8n choice. Run by `up` and `update`.
+n8n_reconcile() {
+    if (( N8N_ON )); then
+        n8n_decided "$AET_ROOT/.env" && return 0
+        local listed=0; n8n_in_profiles "$AET_ROOT/.env" && listed=1
+        n8n_record "$AET_ROOT/.env" on || die "could not write .env — nothing was changed"
+        if (( ! listed )); then warn "n8n stays enabled: this install has n8n data. No owner account yet? Create it now at $(n8n_url)"; fi
+    elif [[ -n "$(dc --profile n8n ps -aq n8n 2>/dev/null)" ]]; then
+        warn "n8n is disabled in .env: removing its container (its data is kept)"
+        dc --profile n8n rm -sf n8n >/dev/null 2>&1 || die "could not stop the disabled n8n"
+    fi
+}
+cmd_enable() {
+    [[ $# -eq 1 && $1 == n8n ]] || die "usage: aetulla enable n8n"
+    preflight_light
+    use_effective_lock
+    hw_check
+    n8n_record "$AET_ROOT/.env" on || die "could not write .env — nothing was changed"
+    set_services
+    ctr_check
+    dc up -d --no-deps n8n || die "could not start n8n"
+    wait_for n8n 180 http200 "$(n8n_url)/healthz" || die "n8n started but is not healthy"
+    n8n_owner_warning
+}
+cmd_disable() {
+    [[ $# -eq 1 && $1 == n8n ]] || die "usage: aetulla disable n8n"
+    preflight_light
+    use_effective_lock
+    n8n_record "$AET_ROOT/.env" off || die "could not write .env — nothing was changed"
+    set_services
+    (( ! N8N_ON )) || die "n8n is still listed in COMPOSE_PROFILES (your shell environment or '*'): remove it there"
+    dc --profile n8n rm -sf n8n >/dev/null || die "could not stop n8n"
+    ok "n8n is disabled and its container removed; its data is kept"
+}
+
 # Start the core services with the effective lock (named services only, never a bare `compose up`).
 # `--recreate SERVICE...` (egress-check) force-recreates exactly those, behind the same lock and guards.
 cmd_up() {
@@ -1010,7 +1063,14 @@ cmd_up() {
     use_effective_lock
     hw_check
     ctr_check
-    if (( recreate )); then dc up -d --force-recreate --no-deps "$@"
+    n8n_reconcile
+    if (( recreate )); then
+        local s svcs=()
+        for s in "$@"; do
+            if [[ $s == n8n ]] && (( ! N8N_ON )); then info "n8n: disabled — not recreated"; else svcs+=("$s"); fi
+        done
+        (( ${#svcs[@]} )) || return 0                  # an empty list would recreate EVERY service
+        dc up -d --force-recreate --no-deps "${svcs[@]}"
     else
         local_auth_prepare
         dc up -d "${CORE_SERVICES[@]}" && local_auth_filter && dc ps
@@ -1044,6 +1104,7 @@ lock_promote() {
     health_e2e || die "chat check failed — not promoting"
     # what runs must be what the lock says (else we would pin a version nobody tested)
     for c in "open-webui:OPENWEBUI_VERSION" "n8n:N8N_VERSION" "mem0_store:QDRANT_VERSION" "ollama-keepalive:CURL_VERSION"; do
+        [[ ${c%%:*} != n8n ]] || (( N8N_ON )) || continue
         key=${c#*:}; tag=$(tag_of "$(ctr_image "${c%%:*}")")
         [[ "$tag" == "$(lock_val "$AET_LOCK_RESOLVED" "$key")" ]] || die "${c%%:*} runs $tag but resolved.lock has $key=$(lock_val "$AET_LOCK_RESOLVED" "$key")"
     done
@@ -1073,6 +1134,7 @@ cmd_status() {
         case "$c" in playwright|web-extractor) shown="playwright $(ctr_pw_version "$c")"; [[ "$shown" != "playwright " ]] || shown="$(tag_of "${have:-none}") (legacy image)";; esac   # local builds: baked version
         printf '  %-18s %-8s %s\n' "$c" "$run" "$shown$([[ -n "$want" && "$have" != "$want" && "$c" != playwright ]] && echo "  (pinned $(tag_of "$want"))")"
     done
+    (( N8N_ON )) || printf '  %-18s %s\n' n8n "disabled (optional)"
     for c in "${OPTIONAL_SERVICES[@]}"; do   # optional: shown only when installed, never part of the health verdict
         docker inspect "$(cn "$c")" >/dev/null 2>&1 || continue
         printf '  %-18s %-8s %s\n' "$c" "$(is_running "$c" && echo running || echo stopped)" "$(tag_of "$(ctr_image "$c")") (optional)"
@@ -1128,6 +1190,7 @@ cmd_update() {
     use_effective_lock     # --dry-run and the pins path must compare against what is installed, not compose defaults
     if (( AET_DRYRUN )); then update_dry_run; return; fi
     preflight_light
+    n8n_reconcile
     local_auth_prepare
     if (( AUTH_CHANGED )); then
         dc up -d --no-deps mem0_store mem0 open-webui >/dev/null || die "could not recreate the memory services — run bin/aetulla up"

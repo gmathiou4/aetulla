@@ -20,7 +20,10 @@ x-playwright-version: &playwright_version "${PLAYWRIGHT_VERSION:-1.60.0}"
 
 services:
 
+  # OPTIONAL, off by default (Y-173): a fresh n8n has no owner and does not check Host, so a website could claim it
+  # through DNS rebinding. Turn it on with `bin/aetulla enable n8n`, then create the owner account at once.
   n8n:
+    profiles: ["n8n"]
     image: n8nio/n8n:${N8N_VERSION:-2.49.8}
     container_name: ${AETULLA_CTR_PREFIX:-}n8n
     restart: unless-stopped

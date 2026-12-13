@@ -31,7 +31,7 @@ disp() { case "$1" in sha256:*) echo "sha256:${1:7:12}";; *) echo "$1";; esac; }
 resolve_targets() {
     local L=$AET_LOCK_COMMITTED
     N_OWUI=; N_N8N=; N_QDRANT=; N_CURL=; N_PW=; N_MEM0=; N_PY=; N_STT=; N_OLLAMA=; N_LITELLM=
-    T_LITELLM=; T_LITELLM_D=
+    T_LITELLM=; T_LITELLM_D=; T_N8N=
     if [[ $AET_CHANNEL == locked ]]; then
         T_OWUI=$(lock_val "$L" OPENWEBUI_VERSION); T_N8N=$(lock_val "$L" N8N_VERSION)
         T_QDRANT=$(lock_val "$L" QDRANT_VERSION);  T_CURL=$(lock_val "$L" CURL_VERSION)
@@ -51,7 +51,9 @@ resolve_targets() {
     fi
     # n8n: ask n8n's own update-notification API (what its UI banner uses), not GitHub, so "stable" means
     # exactly what n8n says. No fallback to another source: if it is unreachable the row is `unresolved`.
-    T_N8N=$(res n8n-latest "$(cur_or "$(tag_of "$(ctr_image n8n)")" "$(lock_val_eff N8N_VERSION)")") || { T_N8N=; N_N8N="n8n versions API unreachable"; }
+    if (( N8N_ON )); then   # disabled: do not even ask n8n's API
+        T_N8N=$(res n8n-latest "$(cur_or "$(tag_of "$(ctr_image n8n)")" "$(lock_val_eff N8N_VERSION)")") || { T_N8N=; N_N8N="n8n versions API unreachable"; }
+    fi
     T_QDRANT=$(res hub-latest qdrant/qdrant v) || { T_QDRANT=; N_QDRANT="cannot resolve tags"; }
     if [[ -n "${AET_QDRANT_TO:-}" && -n $T_QDRANT ]]; then   # stop the chain early (e.g. 1.12.6 = just the first step)
         if res hub-tags qdrant/qdrant v | grep -qxF "$AET_QDRANT_TO"; then T_QDRANT=$AET_QDRANT_TO
@@ -104,8 +106,12 @@ build_rows() {
     row playwright "$cur" "$T_PW" "${N_PW:-rebuild; = version bundled in Open WebUI}"
     cur=$(cur_or "$(ctr_pw_version web-extractor)" "$(lock_val_eff PLAYWRIGHT_VERSION)")
     row web-extractor "$cur" "$T_PW" "${N_PW:-rebuild with the Playwright client above}"
-    cur=$(cur_or "$(tag_of "$(ctr_image n8n)")" "$(lock_val_eff N8N_VERSION)")
-    row n8n "$cur" "$T_N8N" "$N_N8N"
+    if (( N8N_ON )); then
+        cur=$(cur_or "$(tag_of "$(ctr_image n8n)")" "$(lock_val_eff N8N_VERSION)")
+        row n8n "$cur" "$T_N8N" "$N_N8N"
+    else
+        printf '%s|%s|%s|%s|%s\n' n8n - - skipped "disabled (optional)" >> "$PLAN_FILE"
+    fi
     if optional_running litellm; then   # OPTIONAL component: a row only while it runs; otherwise one informational row
         local ll_img; ll_img=$(ctr_image litellm)
         cur=$(cur_or "$(tag_of "$ll_img")" "$(lock_val_eff LITELLM_VERSION)")
