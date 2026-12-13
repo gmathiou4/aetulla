@@ -66,7 +66,8 @@ tail -n1 "$WORK/backup.log"
 docker image inspect "$NETSHOOT" >/dev/null 2>&1 || { say "pulling $NETSHOOT"; docker pull -q "$NETSHOOT" >/dev/null; }
 
 # ---- services to recreate: the running ones, never the GPU voice profile ---------------------------------------------------
-mapfile -t SERVICES < <(docker compose ps --services --filter status=running | grep -vxE 'stt|tts' || true)
+SERVICES=()   # read loop, not mapfile: macOS ships bash 3.2
+while IFS= read -r s; do SERVICES+=("$s"); done < <(docker compose ps --services --filter status=running | grep -vxE 'stt|tts' || true)
 [[ ${#SERVICES[@]} -gt 0 ]] || die "no stack is running (start it with bin/aetulla up)"
 
 # ---- 1. capture -------------------------------------------------------------------------------------------------------------
