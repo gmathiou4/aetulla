@@ -118,6 +118,7 @@ if valves:
     f.valves = f.Valves(**json.loads(valves))
 v = f.valves
 r = requests.post(f"{v.qdrant_url}/collections/{v.collection}/points/scroll", timeout=30,
+                  headers=getattr(f, "_qdrant_headers", dict)(),
                   json={"limit": 1, "with_payload": True,
                         "filter": {"must": [{"key": "user_id", "match": {"value": v.user_id}}]}})
 r.raise_for_status()
@@ -322,12 +323,12 @@ apply_component() { # apply_component NAME "svc ..." pull|build|build-only "K=ne
 # --- Qdrant: one minor at a time, verify collections after each step --------------------------
 qd_url() { echo "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)"; }
 qd_state() { # one line per collection: name, exact point count, vector config. Read-only.
-    python3 -I - "$(qd_url)" <<'PY'
-import json, sys, urllib.request
-base = sys.argv[1]
+    K="$(qd_ro_key)" python3 -I - "$(qd_url)" <<'PY'
+import json, os, sys, urllib.request
+base, key = sys.argv[1], os.environ["K"]
 def call(path, body=None):
     req = urllib.request.Request(base + path, json.dumps(body).encode() if body is not None else None,
-                                 {"Content-Type": "application/json"})
+                                 {"Content-Type": "application/json", **({"api-key": key} if key else {})})
     return json.load(urllib.request.urlopen(req, timeout=30))["result"]
 for c in sorted(x["name"] for x in call("/collections")["collections"]):
     n = call(f"/collections/{c}/points/count", {"exact": True})["count"]

@@ -1,7 +1,7 @@
 """
 title: Mem0 Memory
 author: aetulla
-version: 1.4.1
+version: 1.4.2
 description: >
   Ambient long-term memory via local OpenMemory + Qdrant + Ollama.
   inlet  = semantic recall (Ollama embed -> Qdrant filtered vector search -> inject).
@@ -30,9 +30,11 @@ description: >
   1.4.1: the guard's per-check timeout is the `timeout` valve again (60 s, as in 1.3.0), not a fixed
   short one: OpenMemory does not answer while it extracts facts from the previous turn, and a short
   timeout turned that wait into `memory unavailable`.
+  1.4.2: the Qdrant calls send an API key (valve qdrant_api_key, else env QDRANT_READ_ONLY_API_KEY).
 requirements: requests
 """
 
+import os
 import re
 import requests
 import time
@@ -105,6 +107,10 @@ class Filter:
             default="http://mem0_store:6333",
             description="Qdrant REST base.",
         )
+        qdrant_api_key: str = Field(
+            default="",
+            description="Qdrant API key. Empty = the environment variable QDRANT_READ_ONLY_API_KEY (recall only reads).",
+        )
         ollama_url: str = Field(
             default="http://host.docker.internal:11434",
             description="Ollama base for query embedding.",
@@ -166,6 +172,10 @@ class Filter:
         self._recall_failed = True
         print(f"AETULLA-MEM recall failed: {step}: {str(why)[:200]}", flush=True)
 
+    def _qdrant_headers(self) -> dict:
+        key = self.valves.qdrant_api_key or os.environ.get("QDRANT_READ_ONLY_API_KEY", "")
+        return {"api-key": key} if key else {}
+
     def _log(self, *a):
         if self.valves.debug:
             print("[mem0]", *a)
@@ -196,6 +206,7 @@ class Filter:
         try:
             r = requests.post(
                 f"{self.valves.qdrant_url}/collections/{self.valves.collection}/points/search",
+                headers=self._qdrant_headers(),
                 json={
                     "vector": vec,
                     "limit": self.valves.top_k,

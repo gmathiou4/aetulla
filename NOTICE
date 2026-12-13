@@ -9,4 +9,7 @@ source files; see the header of each file.
 patch_mem0_ollama.py contains two lines of the mem0ai library (same project and
 license) and replaces them when the mem0 image is built.
 
+patch_mem0_api.py contains lines of OpenMemory's main.py (same project and license) and
+replaces them when the mem0 image is built.
+
 The upstream LICENSE file reads "Copyright [2023] [Taranjeet Singh]".

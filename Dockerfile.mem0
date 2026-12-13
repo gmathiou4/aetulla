@@ -24,5 +24,11 @@ COPY categorization.py.patched /usr/src/openmemory/app/utils/categorization.py
 COPY patch_mem0_ollama.py /tmp/patch_mem0_ollama.py
 RUN python3 /tmp/patch_mem0_ollama.py && rm /tmp/patch_mem0_ollama.py
 
+# Patch 6: no CORS, and only a local Host / Origin may call the API (it has no authentication). The script
+# aborts the build if upstream's main.py changed.
+COPY local_guard.py /usr/src/openmemory/app/local_guard.py
+COPY patch_mem0_api.py /tmp/patch_mem0_api.py
+RUN python3 /tmp/patch_mem0_api.py && rm /tmp/patch_mem0_api.py
+
 # Patch 4: DELETE /api/v1/memories/ also removes the vector (upstream only soft-deletes in SQL; the Open WebUI filter reads Qdrant directly).
 COPY memories.py.patched /usr/src/openmemory/app/routers/memories.py

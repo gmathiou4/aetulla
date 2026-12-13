@@ -169,6 +169,14 @@ def extraction_prompt():
     return FACT_RETRIEVAL_PROMPT.strip() + "\n\n" + rules
 
 
+def qdrant_connection():
+    """Where Qdrant is, with its API key when one is set. With a key the client needs a full URL: given host + port
+    and a key it switches to https."""
+    host, port = os.environ.get("QDRANT_HOST", "mem0_store"), int(os.environ.get("QDRANT_PORT", "6333"))
+    key = os.environ.get("QDRANT_API_KEY")
+    return {"url": f"http://{host}:{port}", "api_key": key} if key else {"host": host, "port": port}
+
+
 def get_default_memory_config():
     """Get default memory client configuration with sensible defaults.
 
@@ -182,8 +190,7 @@ def get_default_memory_config():
             "provider": "qdrant",
             "config": {
                 "collection_name": os.environ.get("QDRANT_COLLECTION", "openmemory"),
-                "host": os.environ.get("QDRANT_HOST", "mem0_store"),
-                "port": int(os.environ.get("QDRANT_PORT", "6333")),
+                **qdrant_connection(),
                 "embedding_model_dims": int(os.environ.get("EMBED_DIMS", "768")),
             }
         },
