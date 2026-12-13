@@ -59,7 +59,9 @@ and open source (Apache-2.0). Some programs it uses have their own terms: see
 4. It asks two questions. Press Enter to accept each suggested answer. (The
    second is your timezone: type yours if the suggestion is wrong.)
 5. Wait. The first time often takes 30 minutes or more, depending on your
-   internet speed.
+   internet speed. While Open WebUI downloads its files, the script prints a
+   line about every 30 seconds. If it gives up after 45 minutes, wait until
+   the download is done and run `./setup.sh` again.
 
 **Start using it**
 
@@ -99,7 +101,9 @@ rest: detects the Ollama URL, writes `.env` with a fresh `N8N_ENCRYPTION_KEY`,
 pulls the models (`qwen3:8b` and `nomic-embed-text`), builds and starts the
 stack, creates the Open WebUI admin account, applies the settings in
 `config/openwebui/`, and runs a memory check. The first run builds the patched
-`mem0` image and downloads several GB, so give it time.
+`mem0` image and downloads several GB, so give it time. It waits up to 45
+minutes for Open WebUI's first start; change that with
+`AETULLA_SETUP_WAIT_SECONDS`.
 
 When it finishes, open <http://localhost:3000> and sign in with the account in
 `~/.aetulla/owui-admin` (line 1 email, line 2 password).

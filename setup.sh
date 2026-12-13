@@ -18,6 +18,45 @@ require_cmd docker
 require_cmd ollama
 require_cmd python3
 
+# How long to wait for Open WebUI (see wait_for_openwebui). Checked before anything is changed.
+OWUI_WAIT_SECONDS="${AETULLA_SETUP_WAIT_SECONDS:-2700}"
+case "$OWUI_WAIT_SECONDS" in
+    ''|*[!0-9]*) fail "AETULLA_SETUP_WAIT_SECONDS must be a whole number of seconds"; exit 1 ;;
+esac
+OWUI_WAIT_SECONDS=$((10#$OWUI_WAIT_SECONDS))
+
+# On its first start Open WebUI downloads about 1 GB before it answers, and Docker calls it "unhealthy" long
+# before that ends. So health alone never ends this wait: only a container that exited or restarted does.
+# Returns 0 healthy, 1 broken, 2 still starting when the time is up.
+wait_for_openwebui() { # wait_for_openwebui CONTAINER MAX_SECONDS
+    local ctr=$1 max=$2 start=$SECONDS next=30 first="" misses=0 noted=0 info state restarts health elapsed
+    while :; do
+        elapsed=$((SECONDS - start))
+        if info=$(docker inspect --format '{{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$ctr" 2>/dev/null); then
+            misses=0
+            read -r state restarts health <<<"$info"
+            [[ "$state" == running && "$health" == healthy ]] && return 0
+            [[ -n "$first" ]] || first=$restarts
+            if [[ "$state" == exited || "$state" == dead ]]; then fail "open-webui stopped (state: ${state})"; return 1; fi
+            if (( restarts > first )); then fail "open-webui restarted while starting (restart count: ${restarts})"; return 1; fi
+        else
+            health=unknown
+            misses=$((misses + 1))
+            if (( misses >= 12 )); then fail "cannot inspect ${ctr}: is Docker still running?"; return 1; fi
+        fi
+        (( elapsed < max )) || return 2
+        if (( elapsed >= next )); then
+            if (( ! noted )); then
+                echo "  The first start downloads about 1 GB inside Open WebUI. This is normal."
+                noted=1
+            fi
+            echo "  still waiting: $((elapsed / 60))m $((elapsed % 60))s, health: ${health}"
+            next=$((elapsed + 30))
+        fi
+        sleep 5
+    done
+}
+
 echo "=== ai-stack setup ==="
 echo ""
 
@@ -163,18 +202,20 @@ if [[ -n "${LITELLM_MASTER_KEY:-}" ]]; then services+=(litellm); fi
 mkdir -p "${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}"     # else Docker creates the bind mount owned by root
 docker compose up -d --build "${services[@]}"
 CTR="${AETULLA_CTR_PREFIX:-}"
-echo "Waiting for open-webui health check..."
-for i in $(seq 1 150); do
-    status=$(docker inspect --format '{{.State.Health.Status}}' "${CTR}open-webui" 2>/dev/null || echo "starting")
-    [[ "$status" == "healthy" ]] && break
-    sleep 2
-done
-if [[ "$status" == "healthy" ]]; then
-    ok "open-webui healthy"
-else
-    fail "open-webui did not become healthy in time (last status: ${status})"
-    STATUS_OK=0
-fi
+echo "Waiting for open-webui health check (up to $((OWUI_WAIT_SECONDS / 60)) minutes)..."
+rc=0
+wait_for_openwebui "${CTR}open-webui" "$OWUI_WAIT_SECONDS" || rc=$?
+case $rc in
+    0) ok "open-webui healthy" ;;
+    2)  fail "open-webui is still starting after $((OWUI_WAIT_SECONDS / 60)) minutes. Setup is NOT finished."
+        echo "  It was left running. Watch it with: docker logs -f ${CTR}open-webui"
+        echo "  When 'docker ps' shows it as healthy, run ./setup.sh again: that finishes the setup."
+        exit 1 ;;
+    *)  echo "  Last 20 log lines of ${CTR}open-webui:"
+        docker logs --tail 20 "${CTR}open-webui" 2>&1 || true
+        fail "Setup is NOT finished. Fix the cause above, then run ./setup.sh again."
+        exit 1 ;;
+esac
 
 echo ""
 echo "=== [5/6] Seeding OpenMemory user + Open WebUI model/function ==="
