@@ -282,10 +282,10 @@ services:
       - RAG_WEB_SEARCH_CONCURRENT_REQUESTS=3
       - MEM0_BASE_URL=http://mem0:8765
       - MEM0_USER_ID=${MEM0_USER_ID:-default_user}
-      # Skip the startup call to huggingface.co (embedding model revision
-      # check). Default 0 so a FRESH install can still download all-MiniLM-L6-v2
-      # on first boot; set HF_HUB_OFFLINE=1 in .env once the model is cached.
-      - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-0}
+      # Never contact huggingface.co. The pinned image ships the embedding model (and Whisper `base`), and a new data
+      # volume receives them. With 0, the first boot re-fetches the embedding repository (~1 GB). Set 0 in .env only to
+      # download a model the image does not have (see README, Privacy).
+      - HF_HUB_OFFLINE=${HF_HUB_OFFLINE:-1}
       # Privacy (Y-94), pinned v0.13.5. The image already sets SCARF_NO_ANALYTICS, DO_NOT_TRACK and ANONYMIZED_TELEMETRY; not repeated.
       - ENABLE_VERSION_UPDATE_CHECK=${ENABLE_VERSION_UPDATE_CHECK:-false}   # no call to api.github.com/repos/open-webui/open-webui/releases
       - ENABLE_COMMUNITY_SHARING=${ENABLE_COMMUNITY_SHARING:-false}         # UI hardening: no share-to-openwebui.com. Persistent ConfigVar: applies on a fresh DB only (Y-16)

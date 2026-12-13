@@ -8,9 +8,8 @@ extraction). Chat/embedding models run on a **native host Ollama install** —
 not containerized.
 
 Chats, memories and model inference stay on your machine. Installing needs
-internet: the first run downloads container images, the Ollama models and Open
-WebUI's embedding model. See [Privacy](#privacy) for what can still go out
-after that.
+internet: the first run downloads container images and the Ollama models. See
+[Privacy](#privacy) for what can still go out after that.
 
 ## Aetulla in plain words
 
@@ -59,9 +58,9 @@ and open source (Apache-2.0). Some programs it uses have their own terms: see
 4. It asks two questions. Press Enter to accept each suggested answer. (The
    second is your timezone: type yours if the suggestion is wrong.)
 5. Wait. The first time often takes 30 minutes or more, depending on your
-   internet speed. While Open WebUI downloads its files, the script prints a
-   line about every 30 seconds. If it gives up after 45 minutes, wait until
-   the download is done and run `./setup.sh` again.
+   internet speed. While it waits for Open WebUI, the script prints a line
+   about every 30 seconds. If it gives up after 45 minutes, wait until
+   `docker ps` shows Open WebUI as healthy and run `./setup.sh` again.
 
 **Start using it**
 
@@ -342,6 +341,7 @@ there if you want it back (`.env.example` lists the names).
 | `N8N_DYNAMIC_BANNERS_ENABLED=false` | n8n | banner fetch from `api.n8n.io` |
 | `ENABLE_VERSION_UPDATE_CHECK=false` | Open WebUI | release check against `api.github.com` |
 | `PIP_DISABLE_PIP_VERSION_CHECK=1` | Open WebUI | `pip` asking `pypi.org` for a newer `pip` (it runs for a function's frontmatter requirements) |
+| `HF_HUB_OFFLINE=1` | Open WebUI | model checks and downloads from `huggingface.co` (see Known exceptions). An `.env` written by an earlier `setup.sh` says `0`. |
 | `ENABLE_OPENAI_API=false` | Open WebUI | the default OpenAI connection (`api.openai.com`); Aetulla uses Ollama only. **Fresh installs only; Y-16 brings it to existing installs** (it is a persistent setting). |
 | `LITELLM_TELEMETRY_DISABLED=true` | LiteLLM | LiteLLM's opt-in usage reporting (the old name `LITELLM_TELEMETRY` was never read in 1.111.1) |
 | `LITELLM_LOCAL_MODEL_COST_MAP=True` | LiteLLM | startup fetch of the model price map from `raw.githubusercontent.com` |
@@ -360,7 +360,8 @@ Already off inside the Open WebUI image, so not repeated: `SCARF_NO_ANALYTICS`, 
 
 ### Known exceptions
 
-- **Model downloads.** Open WebUI (embedding model) and the voice service fetch models from Hugging Face on first boot. That is a download, not telemetry; offline mode is a manual switch for now: set `HF_HUB_OFFLINE=1` in `.env` once the Open WebUI model is cached, then run `bin/aetulla up`. It does not apply to the voice services.
+- **Models that are not in the Open WebUI image.** The image ships its embedding model and Whisper `base`, so Open WebUI runs with `HF_HUB_OFFLINE=1`. Set `HF_HUB_OFFLINE=0` in `.env` and run `bin/aetulla up` before you use any of these, because each needs a download: another embedding model, a reranking model, a Whisper size other than `base`, the local Transformers (SpeechT5) text-to-speech, or a token text splitter with its own Hugging Face tokenizer.
+- **Voice models.** `stt` and `tts` fetch their models on first start. That is a download, not telemetry; `HF_HUB_OFFLINE` does not apply to them.
 - **Web search.** If you use Open WebUI's web search, the queries and the pages fetched go to the internet. That is your action.
 - **LiteLLM admin UI.** Opening the autorouter page makes LiteLLM fetch presets from GitHub. LiteLLM listens on `127.0.0.1` only and nothing in the stack opens that page.
 - **Ollama** runs on the host, outside this compose file, with its own settings.

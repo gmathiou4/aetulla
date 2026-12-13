@@ -25,8 +25,8 @@ case "$OWUI_WAIT_SECONDS" in
 esac
 OWUI_WAIT_SECONDS=$((10#$OWUI_WAIT_SECONDS))
 
-# On its first start Open WebUI downloads about 1 GB before it answers, and Docker calls it "unhealthy" long
-# before that ends. So health alone never ends this wait: only a container that exited or restarted does.
+# A first start can be slow (a model download when HF_HUB_OFFLINE=0, a slow disk), and Docker calls the container
+# "unhealthy" long before it ends. So health alone never ends this wait: only a container that exited or restarted does.
 # Returns 0 healthy, 1 broken, 2 still starting when the time is up.
 wait_for_openwebui() { # wait_for_openwebui CONTAINER MAX_SECONDS
     local ctr=$1 max=$2 start=$SECONDS next=30 first="" misses=0 noted=0 info state restarts health elapsed
@@ -47,7 +47,7 @@ wait_for_openwebui() { # wait_for_openwebui CONTAINER MAX_SECONDS
         (( elapsed < max )) || return 2
         if (( elapsed >= next )); then
             if (( ! noted )); then
-                echo "  The first start downloads about 1 GB inside Open WebUI. This is normal."
+                echo "  The first start of Open WebUI can take a few minutes. This is normal."
                 noted=1
             fi
             echo "  still waiting: $((elapsed / 60))m $((elapsed % 60))s, health: ${health}"
