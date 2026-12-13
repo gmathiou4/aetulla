@@ -66,7 +66,8 @@ tail -n1 "$WORK/backup.log"
 docker image inspect "$NETSHOOT" >/dev/null 2>&1 || { say "pulling $NETSHOOT"; docker pull -q "$NETSHOOT" >/dev/null; }
 
 # ---- services to recreate: the running ones, never the GPU voice profile ---------------------------------------------------
-mapfile -t SERVICES < <(docker compose ps --services --filter status=running | grep -vxE 'stt|tts' || true)
+SERVICES=()   # read loop, not mapfile: macOS ships bash 3.2
+while IFS= read -r s; do SERVICES+=("$s"); done < <(docker compose ps --services --filter status=running | grep -vxE 'stt|tts' || true)
 [[ ${#SERVICES[@]} -gt 0 ]] || die "no stack is running (start it with bin/aetulla up)"
 
 # ---- 1. capture -------------------------------------------------------------------------------------------------------------
@@ -173,10 +174,12 @@ done
 
 # ---- 4. remove the test memory (OpenMemory API; the Qdrant point is removed by its DELETE route) -----------------------
 say "removing the test memory"
-QDRANT="http://127.0.0.1:$QDRANT_PORT" MEM0="http://127.0.0.1:$MEM0_PORT" COLL=$COLLECTION UID_=$MEM0_USER TOKEN=$TOKEN python3 -I - <<'PY' || echo "! could not remove the test memory (token $TOKEN): delete it by hand"
+QDRANT="http://127.0.0.1:$QDRANT_PORT" MEM0="http://127.0.0.1:$MEM0_PORT" COLL=$COLLECTION UID_=$MEM0_USER TOKEN=$TOKEN QKEY="$(env_get QDRANT_READ_ONLY_API_KEY "")" python3 -I - <<'PY' || echo "! could not remove the test memory (token $TOKEN): delete it by hand"
 import json, os, urllib.request
 def call(method, url, body=None):
-    req = urllib.request.Request(url, None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json"}, method=method)
+    head = {"Content-Type": "application/json"}
+    if url.startswith(os.environ["QDRANT"]) and os.environ["QKEY"]: head["api-key"] = os.environ["QKEY"]
+    req = urllib.request.Request(url, None if body is None else json.dumps(body).encode(), head, method=method)
     return json.load(urllib.request.urlopen(req, timeout=30))
 pts = call("POST", os.environ["QDRANT"] + "/collections/" + os.environ["COLL"] + "/points/scroll", {"limit": 1000, "with_payload": True})["result"]["points"]
 ids = [p["id"] for p in pts if os.environ["TOKEN"] in json.dumps(p.get("payload", {}))]

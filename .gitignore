@@ -14,6 +14,8 @@
 !/categorization.py.patched
 !/memories.py.patched
 !/patch_mem0_ollama.py
+!/patch_mem0_api.py
+!/local_guard.py
 !/assets/
 !/bin/
 !/config/

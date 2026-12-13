@@ -143,8 +143,9 @@ this repo, which can be older than your updated data. Use `bin/aetulla up`.
 
 Every published port binds to `127.0.0.1`, so nothing is reachable from the
 LAN. The `*_PORT` variables in `.env` change the port numbers, not the bind
-address. `mem0` and `mem0_store` have no authentication: put an authenticated
-proxy in front of them before exposing them anywhere. `playwright` and
+address. `mem0` has no authentication: put an authenticated proxy in front of it,
+or of `mem0_store`, before exposing either anywhere (see
+[Local API security](#local-api-security)). `playwright` and
 `web-extractor` publish no host port.
 
 The LiteLLM aliases in `litellm/config.yaml` point at models `setup.sh` does
@@ -170,7 +171,8 @@ These steps confirm it.
    ```bash
    COL=$(grep -m1 '^QDRANT_COLLECTION=' .env | cut -d= -f2)
    COL=${COL:-openmemory_default}
-   curl -s "http://127.0.0.1:6333/collections/$COL" | python3 -m json.tool | grep -A2 '"vectors"'
+   KEY=$(grep -m1 '^QDRANT_READ_ONLY_API_KEY=' .env | cut -d= -f2)
+   curl -s -K <(printf 'header = "api-key: %s"\n' "$KEY") "http://127.0.0.1:6333/collections/$COL" | python3 -m json.tool | grep -A2 '"vectors"'
    ```
    Expect `"size": 768` (or whatever `EMBED_DIMS` you set). If it shows the
    wrong size, your embedder model changed after the collection already
@@ -180,7 +182,8 @@ These steps confirm it.
    next write then creates the collection again:
    ```bash
    bin/aetulla backup all \
-     && curl -fsS -X DELETE "http://127.0.0.1:6333/collections/$COL" \
+     && curl -fsS -K <(printf 'header = "api-key: %s"\n' "$(grep -m1 '^QDRANT_API_KEY=' .env | cut -d= -f2)") \
+          -X DELETE "http://127.0.0.1:6333/collections/$COL" \
      && docker compose restart mem0
    ```
 
@@ -368,6 +371,25 @@ Already off inside the Open WebUI image, so not repeated: `SCARF_NO_ANALYTICS`, 
 - **Image pulls** (`docker pull`) contact the registries; that is Docker, not the services.
 - **The `aetulla` command.** `bin/aetulla status` asks `api.github.com` for the newest Ollama version, and `bin/aetulla update` contacts GitHub and the image and model registries. Both run on the host, only when you call them.
 - **Voice services.** `stt` and `tts` (optional, experimental `voice` profile) are not exercised by `egress-check` yet. `HF_HUB_DISABLE_TELEMETRY` on `stt` is set but not capture-verified.
+
+### Local API security
+
+`mem0` and Qdrant listen on `127.0.0.1` only, but a web page you visit runs in your browser and can reach that
+address too. What stops it:
+
+- **Qdrant** asks for an API key on every data request, and sends no CORS headers. `setup.sh` (and `bin/aetulla up`
+  on an older install) writes two keys to `.env`: `QDRANT_API_KEY` (mem0, backup, restore) and
+  `QDRANT_READ_ONLY_API_KEY` (memory recall, checks). The Qdrant dashboard asks for one of them. Your own tools and
+  n8n workflows that call Qdrant need the `api-key` header.
+- **mem0** sends no CORS headers and refuses a request whose `Host` is not a local name, or that carries an `Origin`
+  other than its own. To call it by another name, add it to `MEM0_ALLOWED_HOSTS` in `.env`.
+
+`bin/aetulla status` checks both. `bin/aetulla rollback` refuses a backup whose mem0 image predates this protection.
+
+**Not covered:** `mem0` has **no authentication**, so any program on this computer, and any container in this stack,
+can read and delete memories. Keys travel over plain HTTP on this computer only. Open WebUI, n8n and the `voice`
+services do not check the `Host` header; create the n8n owner account before you use n8n. Do not expose any of these
+ports to a network.
 
 ### Verify
 

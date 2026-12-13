@@ -103,7 +103,7 @@ else
 fi
 # Written into .env when set (process environment): lets a second instance run beside another one.
 for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT \
-         QDRANT_GRPC_PORT LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL; do
+         QDRANT_GRPC_PORT QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL; do
     v="${!k:-$(prev "$k")}"
     if [[ -n "$v" ]]; then export "AET_SET_$k=$v"; fi
 done
@@ -179,6 +179,8 @@ with open(".env", "w") as f:
     f.writelines(out)
 PYEOF
 ok ".env written"
+# Local API keys (Qdrant): kept from a previous .env (above), generated when missing. Names only are printed.
+ok "$(python3 -I lib/keys.py .env)"
 
 # Load the resolved .env values into this shell so every later reference to
 # ${QDRANT_COLLECTION:-...}/${EMBED_MODEL:-...}/etc. reflects what's actually
@@ -290,7 +292,7 @@ fi
 echo ""
 echo "=== [6/6] Verifying 768-dim collection + end-to-end recall ==="
 COLLECTION="${QDRANT_COLLECTION:-openmemory_default}"
-DIMS=$(curl -s "http://localhost:${QDRANT_HTTP_PORT:-6333}/collections/${COLLECTION}" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['config']['params']['vectors']['size'])" 2>/dev/null || echo "ERR")
+DIMS=$(curl -s -K <(printf 'header = "api-key: %s"\n' "${QDRANT_READ_ONLY_API_KEY:-}") "http://localhost:${QDRANT_HTTP_PORT:-6333}/collections/${COLLECTION}" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['config']['params']['vectors']['size'])" 2>/dev/null || echo "ERR")
 if [[ "$DIMS" == "${EMBED_DIMS:-768}" ]]; then
     ok "Qdrant collection '${COLLECTION}' at ${DIMS} dims"
 else

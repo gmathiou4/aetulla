@@ -214,6 +214,10 @@ backup_local_images() { # backup_local_images BK : record what each locally buil
             warn "container $c: its image no longer exists (rebuilt since it started) — saved the container itself with docker commit"
         fi
         echo "$s=$id" >> "$BK/local-images.env"
+        # rollback restores this image: record whether it has the Y-161 Host/Origin guard (and sends the Qdrant key)
+        if [[ $s == mem0 ]] && docker run --rm --network none --entrypoint test "$id" -f /usr/src/openmemory/app/local_guard.py 2>/dev/null; then
+            echo "MEM0_GUARD=1" >> "$BK/meta.env"
+        fi
     done
     echo "LOCAL_IMAGES=1" >> "$BK/meta.env"
 }
@@ -301,6 +305,11 @@ raise SystemExit(f"integrity_check failed: {bad}" if bad else 0)
 PY
 }
 
+# Qdrant API keys (Y-161). A key is never on a command line and never printed: curl reads it from a file descriptor.
+qd_key() { env_get "$AET_ROOT/.env" QDRANT_API_KEY; }                  # admin: snapshots, restore
+qd_ro_key() { env_get "$AET_ROOT/.env" QDRANT_READ_ONLY_API_KEY; }     # everything that only reads
+qd_curl() { curl -K <(printf 'header = "api-key: %s"\n' "$(qd_key)") "$@"; }
+
 backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) or a volume tar (stopped)
     local BK=$1 helper
     helper=$(helper_image)
@@ -318,9 +327,9 @@ backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) o
         mkdir -p "$BK/qdrant"
         before=$(qd_state) || { bad "qdrant: cannot read collections"; return 1; }
         for cl in $(printf '%s\n' "$before" | cut -d' ' -f1); do
-            if snap=$(curl -fsS -m 300 -X POST "$q/collections/$cl/snapshots" | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["result"]["name"])') &&
-               curl -fsS -m 600 -o "$BK/qdrant/$cl.snapshot" "$q/collections/$cl/snapshots/$snap"; then
-                curl -fsS -m 30 -X DELETE "$q/collections/$cl/snapshots/$snap" >/dev/null 2>&1
+            if snap=$(qd_curl -fsS -m 300 -X POST "$q/collections/$cl/snapshots" | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["result"]["name"])') &&
+               qd_curl -fsS -m 600 -o "$BK/qdrant/$cl.snapshot" "$q/collections/$cl/snapshots/$snap"; then
+                qd_curl -fsS -m 30 -X DELETE "$q/collections/$cl/snapshots/$snap" >/dev/null 2>&1
             else
                 bad "qdrant snapshot of collection '$cl' failed"; return 1
             fi
@@ -585,7 +594,7 @@ restore_qdrant() { # restore_qdrant BK
     [[ $mode == snapshot ]] || return 0
     body=$(mktemp)
     while read -r c rest <&3; do
-        code=$(curl -sS -m 600 -o "$body" -w '%{http_code}' -X POST -F "snapshot=@$BK/qdrant/$c.snapshot" \
+        code=$(qd_curl -sS -m 600 -o "$body" -w '%{http_code}' -X POST -F "snapshot=@$BK/qdrant/$c.snapshot" \
             "$(qd_url)/collections/$c/snapshots/upload?priority=snapshot&wait=true") && [[ $code == 200 ]] ||
             { bad "qdrant: restoring collection '$c' failed (HTTP ${code:-none}) $(head -c 300 "$body")"; rm -f "$body"; return 1; }
     done 3< "$BK/qdrant.state"
@@ -650,17 +659,74 @@ hc_recall() { # embed fixed string -> Qdrant points/search -> HTTP 200 and 768-d
     local o coll q
     o=$(ollama_url); coll=$(env_get "$AET_ROOT/.env" QDRANT_COLLECTION openmemory_default)
     q="http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)"
-    O="$o" C="$coll" Q="$q" M="$(env_get "$AET_ROOT/.env" EMBED_MODEL nomic-embed-text)" D="$(env_get "$AET_ROOT/.env" EMBED_DIMS 768)" python3 -I - <<'PY'
+    O="$o" C="$coll" Q="$q" K="$(qd_ro_key)" M="$(env_get "$AET_ROOT/.env" EMBED_MODEL nomic-embed-text)" D="$(env_get "$AET_ROOT/.env" EMBED_DIMS 768)" python3 -I - <<'PY'
 import json, os, urllib.request
-def post(url, body):
-    r = urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=60)
+def post(url, body, key=""):
+    head = {"Content-Type": "application/json", **({"api-key": key} if key else {})}
+    r = urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), head), timeout=60)
     return r.status, json.load(r)
 _, e = post(os.environ["O"] + "/api/embed", {"model": os.environ["M"], "input": "aetulla health check"})
 vec = e["embeddings"][0]
 assert len(vec) == int(os.environ["D"]), f"embedding dim {len(vec)}"
-st, _ = post(f'{os.environ["Q"]}/collections/{os.environ["C"]}/points/search', {"vector": vec, "limit": 1})
+st, _ = post(f'{os.environ["Q"]}/collections/{os.environ["C"]}/points/search', {"vector": vec, "limit": 1}, os.environ["K"])
 assert st == 200, st
 PY
+}
+
+# Does this compose file protect Qdrant with a key? (a rollback in release mode can check out one that does not)
+qd_auth_declared() { grep -q 'QDRANT__SERVICE__API_KEY' "$AET_COMPOSE"; }
+qd_anon_code() { curl -sS -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)/collections"; }
+hc_qdrant_auth() { local c; c=$(qd_anon_code); [[ $c == 401 ]] || { echo "Qdrant answered HTTP $c without a key: run bin/aetulla up"; return 1; }; }
+
+# mem0 has its guard and reaches Qdrant with its key. Read-only: no memory is written.
+hc_mem0_secure() {
+    local c
+    c=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "http://127.0.0.1:$(env_get "$AET_ROOT/.env" MEM0_PORT 8765)/docs")
+    [[ $c == 403 ]] || { echo "mem0 answered HTTP $c to a foreign Host: its Host/Origin guard is missing"; return 1; }
+    docker exec "$(cn mem0)" python3 -W ignore -c '
+import sys
+try:
+    from app.utils.memory import qdrant_connection
+    from qdrant_client import QdrantClient
+    QdrantClient(**qdrant_connection(), check_compatibility=False).get_collections()
+except Exception as e:
+    print("mem0 cannot reach Qdrant with its key:", type(e).__name__)
+    sys.exit(1)'
+}
+
+# Installs made before Y-161: generate the keys, rebuild mem0, after a verified backup. No-op once done.
+local_auth_prepare() { # sets AUTH_CHANGED=1 when the memory services must be recreated
+    AUTH_CHANGED=0
+    qd_auth_declared || return 0
+    if [[ -n "$(qd_key)" && -n "$(qd_ro_key)" ]]; then
+        is_running mem0_store || return 0
+        [[ "$(qd_anon_code)" == 200 ]] || return 0                 # keys set and enforced
+    fi
+    warn "securing the local memory APIs (Qdrant API key, mem0 Host/Origin check): backup first"
+    git_mode                      # recorded in the backup: a rollback on a release install also goes back in git
+    backup_create || die "backup failed — nothing was changed"
+    info "that backup is a safety copy of your data: 'aetulla rollback' refuses it, it predates the guard"
+    info ".env: $(python3 -I "$AET_ROOT/lib/keys.py" "$AET_ROOT/.env")"
+    [[ -n "$(qd_key)" && -n "$(qd_ro_key)" ]] || die "could not write the API keys to .env"
+    dc build -q mem0 >/dev/null || die "mem0 image build failed — the running containers were not changed"
+    AUTH_CHANGED=1
+}
+
+# The Mem0 filter lives in webui.db: an old copy sends no key and recall would stop.
+local_auth_filter() { # local_auth_filter [--no-backup]   (--no-backup: right after a restore from a backup)
+    qd_auth_declared && is_running open-webui || return 0
+    local c rc=0; c=$(cn open-webui)
+    docker cp "$AET_ROOT/lib/filter_sync.py" "$c:/tmp/filter_sync.py" >/dev/null &&
+        docker cp "$AET_ROOT/openwebui/functions/mem0_memory.py" "$c:/tmp/mem0_memory.py" >/dev/null || { bad "cannot copy the filter into open-webui"; return 1; }
+    docker exec "$c" python3 /tmp/filter_sync.py /app/backend/data/webui.db /tmp/mem0_memory.py --check || rc=$?
+    case $rc in
+        0) return 0 ;;
+        4) warn "memory recall needs that change to work"; return 0 ;;
+        3) ;;
+        *) bad "cannot read the Mem0 filter in webui.db"; return 1 ;;
+    esac
+    [[ "${1:-}" == --no-backup ]] || "$AET_ROOT/bin/aetulla" backup webui || { bad "backup failed — filter not changed"; return 1; }
+    docker exec "$c" python3 /tmp/filter_sync.py /app/backend/data/webui.db /tmp/mem0_memory.py
 }
 
 hc_litellm() { http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" LITELLM_PORT 4000)/health/liveliness"; }
@@ -674,7 +740,9 @@ health_optional() { # informational only: an optional service must never fail th
 health_all() { # sets FAILED
     FAILED=()
     wait_for mem0_store       60  http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)/readyz"
+    ! qd_auth_declared || wait_for qdrant-auth 15 hc_qdrant_auth
     wait_for mem0             90  http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" MEM0_PORT 8765)/docs"
+    ! qd_auth_declared || wait_for mem0-secure 30 hc_mem0_secure
     wait_for playwright       60  hc_playwright
     wait_for web-extractor    60  hc_extractor
     wait_for ollama-keepalive 20  is_running ollama-keepalive
@@ -806,6 +874,12 @@ n8n_recover() {
 do_rollback() { # do_rollback BK
     local bk=$1 pw legacy=
     local HEALTH_FORCE_FAIL=          # a forced failure must not poison the rollback's own checks
+    # A mem0 image from before Y-161 has no guard and sends no Qdrant key: restoring it would open mem0 and break writes.
+    if qd_auth_declared && [[ "$(env_get "$bk/meta.env" MEM0_GUARD)" != 1 ]]; then
+        bad "rollback refused: $bk holds no mem0 image with the Host/Origin guard (it predates it)."
+        info "Restoring it would open mem0 to websites and stop memory writes. Nothing was changed."
+        return 2
+    fi
     echo; warn "ROLLBACK from $bk"
     { qd_backup_usable "$bk" && qd_space_ok "$bk" && local_images_usable "$bk"; } || { bad "rollback not started, nothing was restored. Backup: $bk"; return 1; }
     local s running=()
@@ -843,6 +917,7 @@ do_rollback() { # do_rollback BK
     # shellcheck disable=SC2086  # service names, split on purpose
     { [[ -z "$locals" ]] || dc up -d --no-build --no-deps --force-recreate $locals >/dev/null 2>&1; } &&
         dc up -d --no-build "${CORE_SERVICES[@]}" >/dev/null 2>&1 || { bad "could not start previous versions"; AET_OVERRIDES=(); return 1; }
+    local_auth_filter --no-backup || warn "Mem0 filter not updated: memory recall may not work"
     health_all
     local rc=$?
     echo "  data check after healthy (integrity, schema version, no lost rows):"
@@ -936,7 +1011,10 @@ cmd_up() {
     hw_check
     ctr_check
     if (( recreate )); then dc up -d --force-recreate --no-deps "$@"
-    else dc up -d "${CORE_SERVICES[@]}" && dc ps; fi
+    else
+        local_auth_prepare
+        dc up -d "${CORE_SERVICES[@]}" && local_auth_filter && dc ps
+    fi
 }
 
 # update on a stopped stack (reboot, `docker system prune`): bring it up on the locked versions first and require it
@@ -1017,7 +1095,10 @@ cmd_rollback() {
     [[ -d "$bk" ]] || die "no backup found (looked in $AET_BACKUP_ROOT)"
     # the lockfile that matches those images: compose must resolve the SAME versions as the pinned images
     if [[ -f "$bk/versions.prev.lock" ]]; then AET_LOCKFILE="$bk/versions.prev.lock"; fi
-    if do_rollback "$bk"; then
+    local rc=0
+    do_rollback "$bk" || rc=$?
+    [[ $rc -ne 2 ]] || exit 1        # refused: the message is above, nothing was touched
+    if [[ $rc -eq 0 ]]; then
         if [[ -f "$bk/versions.prev.lock" ]]; then
             if [[ "$(basename "$(cat "$bk/versions.prev.lock.src" 2>/dev/null)")" == resolved.lock ]]; then cp "$bk/versions.prev.lock" "$AET_LOCK_RESOLVED"; else rm -f "$AET_LOCK_RESOLVED"; fi
         fi
@@ -1046,6 +1127,12 @@ cmd_update() {
     [[ $AET_CHANNEL == latest || $AET_CHANNEL == locked ]] || die "--channel must be 'latest' or 'locked'"
     use_effective_lock     # --dry-run and the pins path must compare against what is installed, not compose defaults
     if (( AET_DRYRUN )); then update_dry_run; return; fi
+    preflight_light
+    local_auth_prepare
+    if (( AUTH_CHANGED )); then
+        dc up -d --no-deps mem0_store mem0 open-webui >/dev/null || die "could not recreate the memory services — run bin/aetulla up"
+    fi
+    local_auth_filter || die "the Mem0 filter was not updated — nothing else was changed"
     if [[ $AET_CHANNEL == latest ]]; then update_apply_latest; else update_apply_pins; fi
 }
 
