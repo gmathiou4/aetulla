@@ -255,21 +255,28 @@ rollback_component() { # rollback_component NAME "svc ..." "K=old ..."
     fi
     hw_undo                # data is back (or the component has none): the mark follows it
     for s in $svcs; do   # locally built images come back from the tag backup_create made
-        [[ -f "$BK/local-images.env" ]] && { id=$(sed -n "s/^$s=//p" "$BK/local-images.env"); [[ -n "$id" ]] && docker tag "$id" "$(local_image_name "$s")"; }
+        id=$(sed -n "s/^$s=//p" "$BK/local-images.env" 2>/dev/null)
+        [[ -z "$id" ]] || docker tag "$id" "$(local_image_name "$s")" || { bad "$name: could not restore the previous $s image — left stopped, backup $BK"; return 1; }
     done
     # shellcheck disable=SC2086
-    for s in $AET_EXTRA_RESTORE; do docker tag "${s#*=}" "$(local_image_name "${s%%=*}")"; done   # e.g. the old tts image
+    for s in $AET_EXTRA_RESTORE; do   # e.g. the old tts image
+        docker tag "${s#*=}" "$(local_image_name "${s%%=*}")" || { bad "$name: could not restore the previous ${s%%=*} image — backup $BK"; return 1; }
+    done
     # shellcheck disable=SC2086
-    dc up -d --no-deps --no-build $svcs >>"$AET_LOG" 2>&1 || { bad "$name: could not start previous version"; return 1; }
+    dc up -d --no-deps --no-build --force-recreate $svcs >>"$AET_LOG" 2>&1 || { bad "$name: could not start previous version"; return 1; }
     local HEALTH_FORCE_FAIL=
     if apply_health "${AET_HK:-$name}"; then ok "$name: previous version healthy again"; else bad "$name: STILL unhealthy after rollback (${FAILED[*]}) — backup $BK"; return 1; fi
+    # shellcheck disable=SC2086
+    verify_local_images "$BK" $svcs || { bad "$name: image check after rollback failed"; return 1; }
     [[ -z "$only" ]] || verify_after_health "$BK" >>"$AET_LOG" 2>&1 || { bad "$name: data check after rollback failed"; return 1; }
 }
 apply_component() { # apply_component NAME "svc ..." pull|build|build-only "K=new ..." OLD NEW [PRECHECK_FN] [EXTRA_BUILD_ONLY_SVCS] [HEALTH_KEY]
     local name=$1 svcs=$2 mode=$3 kv=$4 old=$5 new=$6 pre=${7:-} extra=${8:-} p k e id oldkv=""
     AET_HK=${9:-$1}; AET_EXTRA_RESTORE=""     # health-check key; images of build-only extras, to put back on rollback
     for e in $extra; do
-        id=$(docker image inspect -f '{{.Id}}' "$(local_image_name "$e")" 2>/dev/null) && AET_EXTRA_RESTORE="$AET_EXTRA_RESTORE $e=$id"
+        id=$(docker image inspect -f '{{.Id}}' "$(local_image_name "$e")" 2>/dev/null) || continue
+        keep_image "$e" "$id" "$BK" || { bad "$name: cannot keep the current $e image — unchanged"; res_add "$name" "$old" "$new" failed "could not tag the current $e image; nothing was changed"; AET_APPLY_FAILED=1; return 1; }
+        AET_EXTRA_RESTORE="$AET_EXTRA_RESTORE $e=$id"
     done
     for p in $kv; do k=${p%%=*}; oldkv="$oldkv $k=$(lock_get "$k")"; done
     for p in $kv; do lock_set "${p%%=*}" "${p#*=}"; done
@@ -328,7 +335,7 @@ for c in sorted(x["name"] for x in call("/collections")["collections"]):
     print(f"{c} points={n} vectors={json.dumps(v, sort_keys=True)}")
 PY
 }
-qd_ready() { http200 "$(qd_url)/readyz"; }
+qd_ready() { http200 "$(qd_url)/readyz" 2>/dev/null; }   # a poll: callers report the final failure
 qd_tar() { docker run --rm --network none --user 0 --entrypoint sh -v "$(vol qdrant_data):/v:ro" -v "$BK:/out" "$(helper_image)" \
     -c "tar czf /out/$1 -C /v . && chown $(id -u):$(id -g) /out/$1"; }
 qd_untar() { docker run --rm --network none --user 0 --entrypoint sh -v "$(vol qdrant_data):/v" -v "$BK:/bk:ro" "$(helper_image)" \
@@ -362,19 +369,36 @@ apply_qdrant() { # apply_qdrant "1.13.6 1.14.1 ..." OLD
         # failure: restore the pre-step volume + previous image, verify, stop the whole upgrade
         warn "qdrant: restoring pre-step volume and $prev"
         save_ctr_logs mem0_store
-        docker stop "$(cn mem0_store)" >/dev/null 2>&1; qd_untar "$tgz" >>"$AET_LOG" 2>&1
-        lock_set QDRANT_VERSION "$prev"
-        dc up -d --no-deps --no-build mem0_store >>"$AET_LOG" 2>&1
-        local t=0; until qd_ready; do sleep 3; t=$((t+3)); [[ $t -ge 120 ]] && break; done
-        post=$(qd_state 2>/dev/null)
-        info "qdrant image now: $(ctr_image mem0_store)   counts: $(echo "$post" | sed 's/ vectors=.*//' | tr '\n' ';')"
-        [[ "$post" == "$pre" ]] && { hw_undo; AET_INFLIGHT=""; }
-        if [[ "$post" == "$pre" ]]; then ok "qdrant back on $prev (tar restored), collections identical to before"; res_add qdrant "$prev" "$step" "rolled back" "$reason"
-        else bad "qdrant NOT verified after restore — backup $BK ($tgz)"; res_add qdrant "$prev" "$step" "ROLLBACK FAILED" "$reason; backup $BK/$tgz"; fi
+        # every step is checked: "rolled back" is claimed only for a verified store
+        local why=""
+        docker stop "$(cn mem0_store)" >/dev/null 2>&1
+        lock_set QDRANT_VERSION "$prev" || why="could not write the lock"
+        if [[ -n "$why" ]]; then :
+        elif is_running mem0_store; then why="could not stop the store"
+        elif ! qd_untar "$tgz" >>"$AET_LOG" 2>&1; then why="unpacking $tgz failed"
+        elif ! dc up -d --no-deps --no-build mem0_store >>"$AET_LOG" 2>&1; then why="could not start $prev"
+        else
+            local t=0; until qd_ready; do sleep 3; t=$((t+3)); [[ $t -ge 120 ]] && break; done
+            if ! qd_ready; then why="$prev not ready after ${t}s"
+            elif ! post=$(qd_state 2>/dev/null); then why="cannot read the collections"
+            elif [[ "$post" != "$pre" ]]; then why="collections differ from before the upgrade"
+            fi
+            info "qdrant image now: $(ctr_image mem0_store)   counts: $(echo "$post" | sed 's/ vectors=.*//' | tr '\n' ';')"
+        fi
+        AET_APPLY_FAILED=1
+        if [[ -n "$why" ]]; then
+            docker stop "$(cn mem0_store)" >/dev/null 2>&1      # mem0 stays stopped too: never write to an unverified store
+            bad "qdrant NOT restored: $why — qdrant and mem0 left stopped. Volume backup: $BK/$tgz"
+            res_add qdrant "$prev" "$step" "ROLLBACK FAILED" "$reason; $why; backup $BK/$tgz"
+            return 1
+        fi
+        hw_undo; AET_INFLIGHT=""
+        ok "qdrant back on $prev (tar restored), collections identical to before"
+        res_add qdrant "$prev" "$step" "rolled back" "$reason"
         dc up -d --no-deps --no-build mem0 >>"$AET_LOG" 2>&1
         local HEALTH_FORCE_FAIL=
         if apply_health mem0; then ok "mem0 healthy again"; else bad "mem0 unhealthy after the qdrant restore (${FAILED[*]})"; fi
-        AET_APPLY_FAILED=1; return 1
+        return 1
     done
     dc up -d --no-deps mem0 >>"$AET_LOG" 2>&1
     if apply_health mem0 && [[ "$prev" == "${steps##* }" ]]; then

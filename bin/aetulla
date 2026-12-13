@@ -6,7 +6,7 @@
 #                             --dry-run: show current -> target per component, change nothing
 #   aetulla rollback [DIR]    restore the newest (or given) backup and its previous images
 #   aetulla status            versions, health, last backup, Ollama advisory
-#   aetulla up                start the core services on resolved.lock's versions (named, never a bare `compose up`)
+#   aetulla up [--recreate SERVICE...]   start the core services (or recreate those) on resolved.lock's versions
 #   aetulla lock --promote    after a fully healthy run: versions.lock + compose defaults := what is installed
 #   aetulla backup <webui|mem0|qdrant|n8n|all>   backup AND verify; non-zero exit means do not change anything
 #   aetulla owui bootstrap                       first admin + narrow API key (never overwrites; used by setup.sh)
@@ -23,7 +23,7 @@ case "${1:-}" in
     update)   shift; cmd_update "$@" ;;
     rollback) shift; cmd_rollback "$@" ;;
     status)   cmd_status ;;
-    up)       cmd_up ;;
+    up)       shift; cmd_up "$@" ;;
     backup)   shift; cmd_backup "$@" ;;
     owui)     shift; exec python3 -I "$AET_ROOT/lib/owui.py" "$@" ;;
     lock)     shift; cmd_lock "$@" ;;

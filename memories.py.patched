@@ -1,3 +1,9 @@
+# Modified copy of openmemory/api/app/routers/memories.py from OpenMemory (https://github.com/mem0ai/mem0),
+# taken from the mem0/openmemory-mcp image pinned in versions.lock.
+# Licensed under the Apache License, Version 2.0: see LICENSE and NOTICE.
+#
+# Modified by Aetulla (2026):
+# - DELETE /api/v1/memories/ also removes the vector from the vector store.
 # Patched (see docs/UPSTREAM.md): DELETE /api/v1/memories/ also removes the vector from the vector store. Only delete_memories() differs from memories.py.original.
 from datetime import datetime, UTC
 from typing import List, Optional, Set

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 # chat + memory model (thinking is turned off by the kit) and the embedder
-REQUIRED_MODELS=("qwen3:8b" "nomic-embed-text")
+REQUIRED_MODELS=("${LLM_MODEL:-qwen3:8b}" "${EMBED_MODEL:-nomic-embed-text}")
 
 model_present() {
     # `ollama list` shows untagged pulls with an implicit ":latest" suffix

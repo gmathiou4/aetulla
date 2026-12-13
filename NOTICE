@@ -1,0 +1,12 @@
+Aetulla
+Copyright 2026 The Aetulla Authors
+
+This product includes software from Mem0 / OpenMemory (https://github.com/mem0ai/mem0),
+licensed under the Apache License 2.0. The files memory.py.patched, config.py.patched,
+categorization.py.patched and memories.py.patched are modified copies of OpenMemory
+source files; see the header of each file.
+
+patch_mem0_ollama.py contains two lines of the mem0ai library (same project and
+license) and replaces them when the mem0 image is built.
+
+The upstream LICENSE file reads "Copyright [2023] [Taranjeet Singh]".

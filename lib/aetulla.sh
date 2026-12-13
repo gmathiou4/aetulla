@@ -189,6 +189,62 @@ else:
 PY
 }
 
+# --- locally built images in backups ---------------------------------------
+# A rebuild moves the image name; Docker (containerd image store) then deletes the old image even while a container
+# runs from it. So every backup holds its images under its own tag, listed in BK/image-tags.
+img_repo() { local i=${1%%@*}; [[ ${i##*/} != *:* ]] || i=${i%:*}; echo "$i"; }
+keep_image() { # keep_image SERVICE IMAGE_ID BK
+    local tag; tag="$(img_repo "$(local_image_name "$1")"):aetulla-backup-$(basename "$3")"
+    docker tag "$2" "$tag" && echo "$tag" >> "$3/image-tags"
+}
+backup_local_images() { # backup_local_images BK : record what each locally built service RUNS; any failure fails the backup
+    local BK=$1 s c id tag
+    : > "$BK/local-images.env"
+    for s in "${LOCAL_BUILDS[@]}"; do
+        c=$(cn "$s")
+        docker inspect "$c" >/dev/null 2>&1 || { warn "$s: no container — its image is not in this backup"; continue; }
+        [[ "$(ctr_image "$s")" != mcr.microsoft.com/playwright:* ]] || continue     # legacy registry image: images.prev.yml has it
+        id=$(docker inspect -f '{{.Image}}' "$c") || { bad "$s: cannot read the running image"; return 1; }
+        if docker image inspect "$id" >/dev/null 2>&1; then
+            keep_image "$s" "$id" "$BK" || { bad "$s: could not tag the running image"; return 1; }
+        else   # already rebuilt since this container started: the only copy left is the container itself
+            tag="$(img_repo "$(local_image_name "$s")"):aetulla-backup-$(basename "$BK")"
+            docker commit "$c" "$tag" >/dev/null && echo "$tag" >> "$BK/image-tags" &&
+                id=$(docker image inspect -f '{{.Id}}' "$tag") || { bad "$s: the running image is gone and the container could not be saved"; return 1; }
+            warn "container $c: its image no longer exists (rebuilt since it started) — saved the container itself with docker commit"
+        fi
+        echo "$s=$id" >> "$BK/local-images.env"
+    done
+    echo "LOCAL_IMAGES=1" >> "$BK/meta.env"
+}
+drop_backup_images() { # drop_backup_images BK : before a pruned backup is deleted
+    local t s
+    if [[ -f "$1/image-tags" ]]; then
+        while read -r t; do docker image rm "$t" >/dev/null 2>&1 || warn "could not remove image tag $t"; done < "$1/image-tags"
+    fi
+    for s in "${LOCAL_BUILDS[@]}"; do docker image rm "aetulla-rollback/$s:$(basename "$1")" >/dev/null 2>&1; done   # tags of earlier releases
+    return 0
+}
+local_images_usable() { # local_images_usable BK : refuse BEFORE anything is stopped
+    local s id
+    grep -q '^LOCAL_IMAGES=1' "$1/meta.env" 2>/dev/null || warn "this backup has no full image record: locally built images may NOT be restored"
+    [[ -f "$1/local-images.env" ]] || return 0
+    while IFS='=' read -r s id; do
+        [[ -z "$s" ]] || docker image inspect "$id" >/dev/null 2>&1 || { bad "the $s image recorded in this backup no longer exists"; return 1; }
+    done < "$1/local-images.env"
+}
+verify_local_images() { # verify_local_images BK [SERVICE...] : the containers run the recorded image ids
+    local bk=$1 s id have rc=0; shift
+    [[ -f "$bk/local-images.env" ]] || return 0
+    while IFS='=' read -r s id; do
+        [[ -n "$s" ]] || continue
+        [[ $# -eq 0 || " $* " == *" $s "* ]] || continue
+        have=$(docker inspect -f '{{.Image}}' "$(cn "$s")" 2>/dev/null)
+        [[ "$have" == "$id" ]] || { bad "$s runs ${have:0:19}, the backup recorded ${id:0:19}"; rc=1; }
+    done < "$bk/local-images.env"
+    return $rc
+}
+
 # --- backup ---------------------------------------------------------------
 helper_image() { ctr_image open-webui || compose_image open-webui; }
 vol_exists() { docker volume inspect "$(vol "$1")" >/dev/null 2>&1; }
@@ -251,12 +307,17 @@ backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) o
     # Qdrant is part of EVERY backup: while running, one API snapshot per collection (consistent, no
     # downtime) plus qdrant.state (collection / exact point count / vector config) so a restore can be
     # verified; a stopped store is tarred instead. The server-side snapshot is deleted once downloaded.
-    local coll q snap cl
-    coll=$(env_get "$AET_ROOT/.env" QDRANT_COLLECTION openmemory_default)
+    local q snap cl before
     q="http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)"
-    if is_running mem0_store && curl -fsS -m 5 "$q/readyz" >/dev/null 2>&1; then
+    if is_running mem0_store; then
+        local t=0
+        until qd_ready; do
+            sleep 2; t=$((t + 2))
+            [[ $t -lt 60 ]] || { bad "qdrant is running but not ready after ${t}s — not copying a live volume"; return 1; }
+        done
         mkdir -p "$BK/qdrant"
-        for cl in $(curl -fsS -m 10 "$q/collections" | python3 -I -c 'import sys,json;print(" ".join(c["name"] for c in json.load(sys.stdin)["result"]["collections"]))'); do
+        before=$(qd_state) || { bad "qdrant: cannot read collections"; return 1; }
+        for cl in $(printf '%s\n' "$before" | cut -d' ' -f1); do
             if snap=$(curl -fsS -m 300 -X POST "$q/collections/$cl/snapshots" | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["result"]["name"])') &&
                curl -fsS -m 600 -o "$BK/qdrant/$cl.snapshot" "$q/collections/$cl/snapshots/$snap"; then
                 curl -fsS -m 30 -X DELETE "$q/collections/$cl/snapshots/$snap" >/dev/null 2>&1
@@ -264,7 +325,9 @@ backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) o
                 bad "qdrant snapshot of collection '$cl' failed"; return 1
             fi
         done
-        qd_state > "$BK/qdrant.state" 2>/dev/null
+        # the state is the restore's yardstick: it must be readable and match what was there when the snapshots began
+        qd_state > "$BK/qdrant.state" && [[ "$(cat "$BK/qdrant.state")" == "$before" ]] ||
+            { bad "qdrant became unreadable or changed during the backup — run it again"; return 1; }
         echo "snapshot" > "$BK/qdrant.mode"
     elif vol_exists qdrant_data; then
         if docker run --rm --network none --user 0 --entrypoint sh -v "$(vol qdrant_data):/v:ro" -v "$BK:/out" "$helper" \
@@ -286,16 +349,11 @@ backup_create() { # sets BK; writes meta.env, manifest.json, DB copies, files tg
     { echo "TS=$(basename "$BK")"; echo "GIT_MODE=$GIT_MODE"; echo "PREV_GIT_REF=$(git -C "$AET_ROOT" rev-parse HEAD 2>/dev/null)"
       echo "QDRANT_COLLECTION=$coll"; echo "PREV_QDRANT_IMAGE=$(ctr_image mem0_store)"; echo "PREV_PLAYWRIGHT=$(ctr_pw_version playwright)"; } > "$BK/meta.env"
     cp -p "$AET_ROOT/.env" "$BK/.env.bak"; chmod 600 "$BK/.env.bak"   # never in the repo root
-    snapshot_images "$BK/images.prev.yml"
     # keep the images local builds were running, so rollback needs no rebuild/network
-    local s id
-    for s in "${LOCAL_BUILDS[@]}"; do
-        [[ "$(ctr_image "$s")" == "$(local_image_name "$s")" ]] || continue   # legacy registry image: handled by the override
-        id=$(docker inspect -f '{{.Image}}' "$(cn "$s")" 2>/dev/null) || continue
-        docker tag "$id" "aetulla-rollback/$s:$(basename "$BK")" && echo "$s=$id" >> "$BK/local-images.env"
-    done
+    backup_local_images "$BK" || { drop_backup_images "$BK"; mv "$BK" "$AET_BACKUP_ROOT/failed-$(basename "$BK")"; return 1; }
+    snapshot_images "$BK/images.prev.yml"
     # retention: newest N survive (portable: no GNU head -n -N)
-    find "$AET_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort -r | tail -n +$((AET_BACKUP_KEEP + 1)) | while read -r old; do rm -rf "$old"; done
+    find "$AET_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort -r | tail -n +$((AET_BACKUP_KEEP + 1)) | while read -r old; do drop_backup_images "$old"; rm -rf "$old"; done
     ok "backup $BK ($(fmt_size "$BK"))"
     python3 -I - "$BK/manifest.json" <<'PY'
 import json, sys
@@ -391,13 +449,14 @@ cmd_backup() {
 # --- restore (used by rollback) --------------------------------------------
 # Put the locally built images (mem0, web-extractor, playwright) back under their compose names.
 restore_local_images() { # restore_local_images BK
-    local s id img
+    local s id img rc=0
     [[ -f "$1/local-images.env" ]] || return 0
     while IFS='=' read -r s id; do
         [[ -n "$s" ]] || continue
         img=$(local_image_name "$s")
-        [[ -n "$img" ]] && docker tag "$id" "$img"
+        docker tag "$id" "$img" || { bad "could not retag the $s image as $img"; rc=1; }
     done < "$1/local-images.env"
+    return $rc
 }
 restore_data() { # restore_data BK  (stack must be stopped). Hard gate: logical hash == manifest BEFORE start.
     local bk=$1 helper mounts=()
@@ -468,25 +527,78 @@ PY
     return $rc
 }
 
-restore_qdrant() { # restore_qdrant BK  — only needed when the Qdrant image changed
-    local bk=$1 mode helper coll
-    mode=$(cat "$bk/qdrant.mode" 2>/dev/null) || return 0
-    helper=$(helper_image)
-    if [[ "$mode" == tar ]]; then
-        docker run --rm --network none --user 0 --entrypoint sh -v "$(vol qdrant_data):/v" -v "$bk:/bk:ro" "$helper" \
-            -c 'find /v -mindepth 1 -delete && tar xzf /bk/qdrant_data.tgz -C /v'
-    elif [[ -d "$bk/qdrant" ]]; then          # one snapshot per collection
-        local f
-        for f in "$bk"/qdrant/*.snapshot; do
-            [[ -e "$f" ]] || continue
-            curl -fsS -m 600 -X POST -F "snapshot=@$f" \
-                "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)/collections/$(basename "$f" .snapshot)/snapshots/upload?priority=snapshot" >/dev/null || return 1
-        done
-    else                                      # older backups: the single QDRANT_COLLECTION snapshot
-        coll=$(env_get "$bk/meta.env" QDRANT_COLLECTION)
-        curl -fsS -m 300 -X POST -F "snapshot=@$bk/qdrant.snapshot" \
-            "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)/collections/$coll/snapshots/upload?priority=snapshot" >/dev/null
+# Qdrant restore (rollback). Every step is checked: a failure names what failed and reaches the exit code.
+qd_backup_usable() { # qd_backup_usable BK : refuse BEFORE anything is stopped or deleted
+    local bk=$1 c rest f
+    [[ -s "$bk/images.prev.yml" ]] || { bad "$bk has no images.prev.yml: not an update backup"; return 1; }
+    case $(cat "$bk/qdrant.mode" 2>/dev/null) in
+        tar) tar tzf "$bk/qdrant_data.tgz" >/dev/null 2>&1 || { bad "qdrant: qdrant_data.tgz is missing or unreadable"; return 1; } ;;
+        snapshot)
+            [[ -f "$bk/qdrant.state" ]] || { bad "qdrant: the backup has no qdrant.state"; return 1; }
+            while read -r c rest; do
+                [[ -s "$bk/qdrant/$c.snapshot" ]] || { bad "qdrant: no snapshot of collection '$c' in the backup"; return 1; }
+            done < "$bk/qdrant.state"
+            for f in "$bk"/qdrant/*.snapshot; do
+                [[ -e "$f" ]] || continue
+                c=$(basename "$f" .snapshot)
+                grep -q "^$c " "$bk/qdrant.state" || { bad "qdrant: collection '$c' is missing from qdrant.state"; return 1; }
+            done ;;
+        *) bad "qdrant: this backup holds no Qdrant data"; return 1 ;;
+    esac
+}
+
+QD_SPACE_MARGIN_KB=$((1024 * 1024))
+qd_space_ok() { # qd_space_ok BK : room for the safety copy (worst case: uncompressed) before anything is stopped
+    local bk=$1 used free
+    vol_exists qdrant_data || return 0
+    used=$(docker run --rm --network none --user 0 --entrypoint du -v "$(vol qdrant_data):/v:ro" "$(helper_image)" -sk /v | cut -f1)
+    free=$(df -Pk "$bk" | awk 'NR==2 {print $4}')
+    [[ $used =~ ^[0-9]+$ && $free =~ ^[0-9]+$ ]] || { bad "qdrant: cannot measure the data size or the free disk space"; return 1; }
+    (( free >= used + QD_SPACE_MARGIN_KB )) ||
+        { bad "qdrant: not enough disk space for the safety copy: need $(( (used + QD_SPACE_MARGIN_KB) / 1024 )) MB free for $bk, have $(( free / 1024 )) MB"; return 1; }
+}
+
+# Stack stopped on entry. On success Qdrant runs the backup's image (AET_OVERRIDES) with exactly the backup's data.
+# The storage is emptied first: an older Qdrant can not read storage a newer one has migrated. A copy is kept.
+restore_qdrant() { # restore_qdrant BK
+    local BK=$1 mode keep want have c rest code body now t=0    # BK is what qd_tar/qd_untar read
+    mode=$(cat "$BK/qdrant.mode")
+    ! is_running mem0_store || { bad "qdrant: still running — not touching its data"; return 1; }
+    if vol_exists qdrant_data; then
+        keep="qdrant_before_rollback-$(date +%Y%m%d-%H%M%S).tgz"
+        qd_tar "$keep" && tar tzf "$BK/$keep" >/dev/null 2>&1 ||
+            { bad "qdrant: could not save the current data first — nothing deleted"; return 1; }
     fi
+    if [[ $mode == tar ]]; then
+        qd_untar qdrant_data.tgz || { bad "qdrant: unpacking qdrant_data.tgz failed"; return 1; }
+    elif vol_exists qdrant_data; then
+        docker run --rm --network none --user 0 --entrypoint sh -v "$(vol qdrant_data):/v" "$(helper_image)" \
+            -c 'find /v -mindepth 1 -delete' || { bad "qdrant: could not empty the storage"; return 1; }
+    fi
+    dc up -d --no-deps --no-build mem0_store >/dev/null 2>&1 || { bad "qdrant: could not start the previous version"; return 1; }
+    until qd_ready; do
+        sleep 2; t=$((t + 2))
+        [[ $t -lt 120 ]] || { bad "qdrant: not ready after ${t}s"; return 1; }
+    done
+    want=$(env_get "$BK/meta.env" PREV_QDRANT_IMAGE); have=$(ctr_image mem0_store)
+    [[ -z "$want" || "$have" == "$want" ]] || { bad "qdrant: started $have, the backup was made with $want"; return 1; }
+    [[ $mode == snapshot ]] || return 0
+    body=$(mktemp)
+    while read -r c rest <&3; do
+        code=$(curl -sS -m 600 -o "$body" -w '%{http_code}' -X POST -F "snapshot=@$BK/qdrant/$c.snapshot" \
+            "$(qd_url)/collections/$c/snapshots/upload?priority=snapshot&wait=true") && [[ $code == 200 ]] ||
+            { bad "qdrant: restoring collection '$c' failed (HTTP ${code:-none}) $(head -c 300 "$body")"; rm -f "$body"; return 1; }
+    done 3< "$BK/qdrant.state"
+    rm -f "$body"
+    now=$(qd_state) || { bad "qdrant: cannot read collections after the restore"; return 1; }
+    if [[ "$now" != "$(cat "$BK/qdrant.state")" ]]; then
+        while read -r c rest <&3; do
+            have=$(printf '%s\n' "$now" | grep "^$c " || echo "$c missing")
+            [[ "$have" == "$c $rest" ]] || bad "qdrant: collection '$c' differs — backup: $rest  now: ${have#* }"
+        done 3< "$BK/qdrant.state"
+        bad "qdrant: restored collections do not match the backup"; return 1
+    fi
+    info "qdrant restored and verified: $(sed 's/ vectors=.*//' "$BK/qdrant.state" | tr '\n' ';')"
 }
 
 # --- health checks (READ-ONLY) -------------------------------------------
@@ -691,20 +803,33 @@ n8n_recover() {
 }
 
 # --- rollback ---------------------------------------------------------------
-do_rollback() { # do_rollback BK [full]
-    local bk=$1 full=${2:-} pw legacy
+do_rollback() { # do_rollback BK
+    local bk=$1 pw legacy=
     local HEALTH_FORCE_FAIL=          # a forced failure must not poison the rollback's own checks
     echo; warn "ROLLBACK from $bk"
-    docker stop $(cns "${CORE_SERVICES[@]}") >/dev/null 2>&1
+    { qd_backup_usable "$bk" && qd_space_ok "$bk" && local_images_usable "$bk"; } || { bad "rollback not started, nothing was restored. Backup: $bk"; return 1; }
+    local s running=()
+    for s in "${CORE_SERVICES[@]}"; do is_running "$s" && running+=("$(cn "$s")"); done
+    if (( ${#running[@]} )) && ! docker stop "${running[@]}" >/dev/null 2>&1; then
+        docker start "${running[@]}" >/dev/null 2>&1 || warn "could not restart every container: check 'docker ps'"
+        bad "could not stop the stack — nothing was restored. Backup: $bk"
+        return 1
+    fi
     restore_data "$bk" || { bad "data restore FAILED — stack left stopped. Backup: $bk"; return 1; }
-    if [[ -n "$full" || "$(env_get "$bk/meta.env" PREV_QDRANT_IMAGE)" != "$(compose_image mem0_store)" ]]; then
-        restore_qdrant "$bk" && info "qdrant restored"
-    fi
-    restore_local_images "$bk"
-    if [[ "$(env_get "$bk/meta.env" GIT_MODE)" == release ]]; then
-        git -C "$AET_ROOT" checkout --quiet "$(env_get "$bk/meta.env" PREV_GIT_REF)" && info "git: back to previous release"
-    fi
     AET_OVERRIDES=("$bk/images.prev.yml")      # pins the exact images that were running before
+    if ! restore_qdrant "$bk"; then
+        docker stop "$(cn mem0_store)" >/dev/null 2>&1
+        AET_OVERRIDES=()
+        bad "Qdrant restore FAILED — stack left stopped (do not run 'aetulla up'). Retry: bin/aetulla rollback $bk"
+        return 1
+    fi
+    if [[ "$(env_get "$bk/meta.env" GIT_MODE)" == release ]]; then
+        git -C "$AET_ROOT" checkout --quiet "$(env_get "$bk/meta.env" PREV_GIT_REF)" ||
+            { AET_OVERRIDES=(); bad "git checkout of the previous release FAILED — stack left stopped. Retry: bin/aetulla rollback $bk"; return 1; }
+        info "git: back to previous release"
+    fi
+    restore_local_images "$bk" ||
+        { AET_OVERRIDES=(); bad "image restore FAILED — stack left stopped. Retry: bin/aetulla rollback $bk"; return 1; }
     # Backups of a legacy install carry the registry Playwright image, whose version lived in an
     # `npx -y playwright@X` run command: restore that command too (one-time migration shim).
     pw=$(sed -n 's|^    image: mcr.microsoft.com/playwright:v\([0-9.]*\)-noble$|\1|p' "$bk/images.prev.yml")
@@ -713,11 +838,16 @@ do_rollback() { # do_rollback BK [full]
         printf 'services:\n  playwright:\n    command: ["/bin/sh","-c","npx -y playwright@%s run-server --port 3000 --host 0.0.0.0"]\n' "$pw" > "$legacy"
         AET_OVERRIDES+=("$legacy")
     fi
-    dc up -d --no-build "${CORE_SERVICES[@]}" >/dev/null 2>&1 || { bad "could not start previous versions"; AET_OVERRIDES=(); return 1; }
+    # compose keeps a container whose content looks unchanged: recreate the local builds so they run the recorded ids
+    local locals; locals=$(cut -d= -f1 "$bk/local-images.env" 2>/dev/null)
+    # shellcheck disable=SC2086  # service names, split on purpose
+    { [[ -z "$locals" ]] || dc up -d --no-build --no-deps --force-recreate $locals >/dev/null 2>&1; } &&
+        dc up -d --no-build "${CORE_SERVICES[@]}" >/dev/null 2>&1 || { bad "could not start previous versions"; AET_OVERRIDES=(); return 1; }
     health_all
     local rc=$?
     echo "  data check after healthy (integrity, schema version, no lost rows):"
     verify_after_health "$bk" || { bad "data check after healthy FAILED"; rc=1; }
+    verify_local_images "$bk" || { bad "image check FAILED"; rc=1; }
     AET_OVERRIDES=()
     [[ -n "${legacy:-}" ]] && rm -f "$legacy"
     return $rc
@@ -793,12 +923,20 @@ hw_check() { # die if the effective lock is older than a version that already mi
 }
 
 # Start the core services with the effective lock (named services only, never a bare `compose up`).
+# `--recreate SERVICE...` (egress-check) force-recreates exactly those, behind the same lock and guards.
 cmd_up() {
+    local recreate=0
+    case "${1:-}" in
+        "") ;;
+        --recreate) recreate=1; shift; [[ $# -gt 0 ]] || die "usage: aetulla up --recreate SERVICE..." ;;
+        *) die "usage: aetulla up [--recreate SERVICE...]" ;;
+    esac
     preflight_light
     use_effective_lock
     hw_check
     ctr_check
-    dc up -d "${CORE_SERVICES[@]}" && dc ps
+    if (( recreate )); then dc up -d --force-recreate --no-deps "$@"
+    else dc up -d "${CORE_SERVICES[@]}" && dc ps; fi
 }
 
 # update on a stopped stack (reboot, `docker system prune`): bring it up on the locked versions first and require it
@@ -879,7 +1017,7 @@ cmd_rollback() {
     [[ -d "$bk" ]] || die "no backup found (looked in $AET_BACKUP_ROOT)"
     # the lockfile that matches those images: compose must resolve the SAME versions as the pinned images
     if [[ -f "$bk/versions.prev.lock" ]]; then AET_LOCKFILE="$bk/versions.prev.lock"; fi
-    if do_rollback "$bk" full; then
+    if do_rollback "$bk"; then
         if [[ -f "$bk/versions.prev.lock" ]]; then
             if [[ "$(basename "$(cat "$bk/versions.prev.lock.src" 2>/dev/null)")" == resolved.lock ]]; then cp "$bk/versions.prev.lock" "$AET_LOCK_RESOLVED"; else rm -f "$AET_LOCK_RESOLVED"; fi
         fi

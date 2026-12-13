@@ -1,7 +1,7 @@
 """
 title: Mem0 Memory
 author: aetulla
-version: 1.3.0
+version: 1.4.1
 description: >
   Ambient long-term memory via local OpenMemory + Qdrant + Ollama.
   inlet  = semantic recall (Ollama embed -> Qdrant filtered vector search -> inject).
@@ -23,6 +23,13 @@ description: >
   then the total time of the reply. Counts and seconds only, never memory text. Valve
   SHOW_TIMING (default on). inlet/outlet are async because the event emitter is. A broken
   recall shows as `memory unavailable` (not `no memories`) and logs an AETULLA-MEM line.
+  1.4.0: dynamic recall. top_k is now the MAX (default 20, was 5) and score_threshold (0.35, unchanged)
+  decides how many of them are injected, so a broad question gets more memories than a narrow one.
+  The soft-delete guard checks its hits in parallel (8 at a time) and keeps score order;
+  its failure behaviour is unchanged (fail closed). The injected list is capped at top_k.
+  1.4.1: the guard's per-check timeout is the `timeout` valve again (60 s, as in 1.3.0), not a fixed
+  short one: OpenMemory does not answer while it extracts facts from the previous turn, and a short
+  timeout turned that wait into `memory unavailable`.
 requirements: requests
 """
 
@@ -63,6 +70,9 @@ _RECALL_BLOCK = re.compile(
     re.S,
 )
 
+
+# Soft-delete guard: this many checks run at a time (each uses the `timeout` valve; see _only_active).
+_GUARD_WORKERS = 8
 
 # One worker: writes stay in order and never run on Open WebUI's event loop.
 _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aetulla-mem")
@@ -108,7 +118,10 @@ class Filter:
             description="Embedding model (MUST match the embedder mem0 stores with -> 768 dim).",
         )
         # --- retrieval tuning ---
-        top_k: int = Field(default=5, description="Max memories to inject per turn.")
+        top_k: int = Field(
+            default=20,
+            description="Max memories to inject per turn. How many are injected is decided by score_threshold.",
+        )
         score_threshold: float = Field(
             default=0.35,
             description="Min cosine score to inject. Raise to cut noise, lower to recall more.",
@@ -200,7 +213,7 @@ class Filter:
             # payload text lives under .payload.data (confirmed against live store)
             hits = [h for h in r.json().get("result", []) if h.get("payload", {}).get("data")]
             hits = self._only_active(hits)
-            return [h["payload"]["data"] for h in hits]
+            return [h["payload"]["data"] for h in hits[: self.valves.top_k]]  # Qdrant order = score, high first
         except Exception as e:
             self._recall_error("search", f"{type(e).__name__}: {e}")
             return []
@@ -208,23 +221,34 @@ class Filter:
     def _only_active(self, hits: list) -> list:
         """Soft-delete guard. OpenMemory's DELETE / archive / pause only change the SQL state; the Qdrant vector stays. Keep a hit ONLY if
         GET /api/v1/memories/{id} says state == 'active'. Fail CLOSED: 404 (no SQL row), any other state, or any error -> the hit is dropped
-        (an error drops ALL hits: no recall is better than recalling something the user deleted)."""
-        kept = []
-        for h in hits:
+        (a transport error or timeout drops ALL hits: no recall is better than recalling something the user deleted).
+        The checks run in parallel (_GUARD_WORKERS at a time, each with the `timeout` valve); map() keeps the input (score) order."""
+        if not hits:
+            return []
+
+        def check(h):
             try:
                 r = requests.get(
                     f"{self.valves.openmemory_url}/api/v1/memories/{h['id']}",
                     timeout=self.valves.timeout,
                 )
-                if r.status_code == 200 and r.json().get("state") == "active":
-                    kept.append(h)
-                else:
-                    self._log("dropped non-active/unknown memory", h["id"], r.status_code)
-                    if r.status_code not in (200, 404):
-                        self._recall_error("state check", f"HTTP {r.status_code}")
+                return r.status_code, (r.json().get("state") if r.status_code == 200 else None), None
             except Exception as e:
-                self._recall_error("state check", f"{type(e).__name__}: {e}")
+                return None, None, e
+
+        with ThreadPoolExecutor(max_workers=min(_GUARD_WORKERS, len(hits))) as pool:
+            results = list(pool.map(check, hits))
+        kept = []
+        for h, (code, state, err) in zip(hits, results):
+            if err is not None:
+                self._recall_error("state check", f"{type(err).__name__}: {err}")
                 return []
+            if code == 200 and state == "active":
+                kept.append(h)
+            else:
+                self._log("dropped non-active/unknown memory", h["id"], code)
+                if code not in (200, 404):
+                    self._recall_error("state check", f"HTTP {code}")
         return kept
 
     def _store(self, text: str):
