@@ -183,6 +183,7 @@ apply_health() { # apply_health COMPONENT -> 0 healthy; failures are listed in F
                      wait_for filter-recall 120 hc_filter_recall
                      if [[ $AET_CHAT_BASELINE == ok ]]; then chat_check 60; fi ;;
         mem0)        wait_for mem0 120 http200 "http://127.0.0.1:$(env_get "$env" MEM0_PORT 8765)/docs"
+                     ! qd_auth_declared || wait_for mem0-secure 30 hc_mem0_secure
                      wait_for memory-recall 90 hc_recall ;;
         litellm)     wait_for litellm 120 hc_litellm ;;
     esac

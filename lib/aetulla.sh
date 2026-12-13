@@ -214,6 +214,10 @@ backup_local_images() { # backup_local_images BK : record what each locally buil
             warn "container $c: its image no longer exists (rebuilt since it started) — saved the container itself with docker commit"
         fi
         echo "$s=$id" >> "$BK/local-images.env"
+        # rollback restores this image: record whether it has the Y-161 Host/Origin guard (and sends the Qdrant key)
+        if [[ $s == mem0 ]] && docker run --rm --network none --entrypoint test "$id" -f /usr/src/openmemory/app/local_guard.py 2>/dev/null; then
+            echo "MEM0_GUARD=1" >> "$BK/meta.env"
+        fi
     done
     echo "LOCAL_IMAGES=1" >> "$BK/meta.env"
 }
@@ -674,6 +678,22 @@ qd_auth_declared() { grep -q 'QDRANT__SERVICE__API_KEY' "$AET_COMPOSE"; }
 qd_anon_code() { curl -sS -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)/collections"; }
 hc_qdrant_auth() { local c; c=$(qd_anon_code); [[ $c == 401 ]] || { echo "Qdrant answered HTTP $c without a key: run bin/aetulla up"; return 1; }; }
 
+# mem0 has its guard and reaches Qdrant with its key. Read-only: no memory is written.
+hc_mem0_secure() {
+    local c
+    c=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "http://127.0.0.1:$(env_get "$AET_ROOT/.env" MEM0_PORT 8765)/docs")
+    [[ $c == 403 ]] || { echo "mem0 answered HTTP $c to a foreign Host: its Host/Origin guard is missing"; return 1; }
+    docker exec "$(cn mem0)" python3 -W ignore -c '
+import sys
+try:
+    from app.utils.memory import qdrant_connection
+    from qdrant_client import QdrantClient
+    QdrantClient(**qdrant_connection(), check_compatibility=False).get_collections()
+except Exception as e:
+    print("mem0 cannot reach Qdrant with its key:", type(e).__name__)
+    sys.exit(1)'
+}
+
 # Installs made before Y-161: generate the keys, rebuild mem0, after a verified backup. No-op once done.
 local_auth_prepare() { # sets AUTH_CHANGED=1 when the memory services must be recreated
     AUTH_CHANGED=0
@@ -685,6 +705,7 @@ local_auth_prepare() { # sets AUTH_CHANGED=1 when the memory services must be re
     warn "securing the local memory APIs (Qdrant API key, mem0 Host/Origin check): backup first"
     git_mode                      # recorded in the backup: a rollback on a release install also goes back in git
     backup_create || die "backup failed — nothing was changed"
+    info "that backup is a safety copy of your data: 'aetulla rollback' refuses it, it predates the guard"
     info ".env: $(python3 -I "$AET_ROOT/lib/keys.py" "$AET_ROOT/.env")"
     [[ -n "$(qd_key)" && -n "$(qd_ro_key)" ]] || die "could not write the API keys to .env"
     dc build -q mem0 >/dev/null || die "mem0 image build failed — the running containers were not changed"
@@ -721,6 +742,7 @@ health_all() { # sets FAILED
     wait_for mem0_store       60  http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" QDRANT_HTTP_PORT 6333)/readyz"
     ! qd_auth_declared || wait_for qdrant-auth 15 hc_qdrant_auth
     wait_for mem0             90  http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" MEM0_PORT 8765)/docs"
+    ! qd_auth_declared || wait_for mem0-secure 30 hc_mem0_secure
     wait_for playwright       60  hc_playwright
     wait_for web-extractor    60  hc_extractor
     wait_for ollama-keepalive 20  is_running ollama-keepalive
@@ -852,6 +874,12 @@ n8n_recover() {
 do_rollback() { # do_rollback BK
     local bk=$1 pw legacy=
     local HEALTH_FORCE_FAIL=          # a forced failure must not poison the rollback's own checks
+    # A mem0 image from before Y-161 has no guard and sends no Qdrant key: restoring it would open mem0 and break writes.
+    if qd_auth_declared && [[ "$(env_get "$bk/meta.env" MEM0_GUARD)" != 1 ]]; then
+        bad "rollback refused: $bk holds no mem0 image with the Host/Origin guard (it predates it)."
+        info "Restoring it would open mem0 to websites and stop memory writes. Nothing was changed."
+        return 2
+    fi
     echo; warn "ROLLBACK from $bk"
     { qd_backup_usable "$bk" && qd_space_ok "$bk" && local_images_usable "$bk"; } || { bad "rollback not started, nothing was restored. Backup: $bk"; return 1; }
     local s running=()
@@ -1067,7 +1095,10 @@ cmd_rollback() {
     [[ -d "$bk" ]] || die "no backup found (looked in $AET_BACKUP_ROOT)"
     # the lockfile that matches those images: compose must resolve the SAME versions as the pinned images
     if [[ -f "$bk/versions.prev.lock" ]]; then AET_LOCKFILE="$bk/versions.prev.lock"; fi
-    if do_rollback "$bk"; then
+    local rc=0
+    do_rollback "$bk" || rc=$?
+    [[ $rc -ne 2 ]] || exit 1        # refused: the message is above, nothing was touched
+    if [[ $rc -eq 0 ]]; then
         if [[ -f "$bk/versions.prev.lock" ]]; then
             if [[ "$(basename "$(cat "$bk/versions.prev.lock.src" 2>/dev/null)")" == resolved.lock ]]; then cp "$bk/versions.prev.lock" "$AET_LOCK_RESOLVED"; else rm -f "$AET_LOCK_RESOLVED"; fi
         fi

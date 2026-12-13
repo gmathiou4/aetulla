@@ -384,6 +384,8 @@ address too. What stops it:
 - **mem0** sends no CORS headers and refuses a request whose `Host` is not a local name, or that carries an `Origin`
   other than its own. To call it by another name, add it to `MEM0_ALLOWED_HOSTS` in `.env`.
 
+`bin/aetulla status` checks both. `bin/aetulla rollback` refuses a backup whose mem0 image predates this protection.
+
 **Not covered:** `mem0` has **no authentication**, so any program on this computer, and any container in this stack,
 can read and delete memories. Keys travel over plain HTTP on this computer only. Open WebUI, n8n and the `voice`
 services do not check the `Host` header; create the n8n owner account before you use n8n. Do not expose any of these
