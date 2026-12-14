@@ -7,7 +7,7 @@
     "description": ">",
     "manifest": {
       "title": "Mem0 Memory",
-      "author": "ai-stack",
+      "author": "aetulla",
       "version": "1.0.0",
       "description": ">",
       "requirements": "requests"

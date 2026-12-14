@@ -18,7 +18,7 @@ COPY config.py.patched /usr/src/openmemory/app/routers/config.py
 # 'Completions'/AttributeError noise logged on every inferred write.
 COPY categorization.py.patched /usr/src/openmemory/app/utils/categorization.py
 
-# Patch 5 (docs/UPSTREAM.md): never pull a model that is already local (offline start; derived models), and send
+# Patch 5: never pull a model that is already local (offline start; derived models), and send
 # think:false on direct Ollama calls. The script aborts the build if upstream's code changed.
 COPY patch_mem0_ollama.py /tmp/patch_mem0_ollama.py
 RUN python3 /tmp/patch_mem0_ollama.py && rm /tmp/patch_mem0_ollama.py

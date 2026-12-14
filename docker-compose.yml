@@ -5,7 +5,7 @@
 # host (see README.md prerequisites) and point OLLAMA_BASE_URL at it via .env.
 #
 # Every version below is a variable whose DEFAULT is the committed tested set
-# (versions.lock; tests/ asserts the two agree). Never :latest. `bin/aetulla update`
+# (versions.lock). Never :latest. `bin/aetulla update`
 # passes the chosen lockfile as an extra --env-file (channel latest|locked); plain
 # `docker compose ...` still works and uses the defaults.
 
@@ -118,31 +118,6 @@ services:
   # ─────────────────────────────────────────────────────────────
   # SearXNG: disabled (broken WSL2 bind-mount at the runc level); use DuckDuckGo.
   # ─────────────────────────────────────────────────────────────
-  # searxng-redis:
-  #   image: redis:7-alpine
-  #   container_name: searxng-redis
-  #   restart: unless-stopped
-  #   command: redis-server --save "" --appendonly no
-  #
-  # searxng:
-  #   image: searxng/searxng:latest
-  #   container_name: searxng
-  #   restart: unless-stopped
-  #   ports:
-  #     - "127.0.0.1:8888:8080"
-  #   volumes:
-  #     - ./searxng_config:/etc/searxng
-  #   environment:
-  #     - SEARXNG_BASE_URL=http://localhost:8888/
-  #     - TZ=${TZ:-UTC}
-  #   depends_on:
-  #     - searxng-redis
-  #   cap_drop:
-  #     - ALL
-  #   cap_add:
-  #     - CHOWN
-  #     - SETGID
-  #     - SETUID
 
   # ─────────────────────────────────────────────────────────────
   # Playwright server, built locally (playwright/Dockerfile) so its version is part
