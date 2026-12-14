@@ -39,7 +39,7 @@ source "$AET_ROOT/lib/profiles.sh"
 # CORE_SERVICES = everything `up` and `update` touch. voice-profile services (stt, tts) are not here on purpose.
 # VERSIONED_SERVICES = the ones whose image comes from a registry.
 # OPTIONAL_SERVICES: managed (status, health, `update --channel latest`) ONLY while their container exists and runs; never started or required by `up`, `ensure_stack_up`,
-# rollback or versions_match_running. litellm moves into CORE_SERVICES + VERSIONED_SERVICES at the Mem0 switch (docs/model-study-2026-11/proposal/update-litellm.md).
+# rollback or versions_match_running.
 # litellm is CORE exactly when the user has opted in by setting LITELLM_MASTER_KEY in .env. The aliases in litellm/config.yaml name models setup.sh does not install, so without
 # the opt-in the gateway must neither be started by `aetulla up` nor required by health/rollback; with it, it is part of the stack like any other service. Listed BEFORE mem0.
 # n8n is CORE exactly when its profile is on (lib/profiles.sh); otherwise it is never named to compose, so never started.
@@ -1111,7 +1111,11 @@ lock_promote() {
     python3 -I "$AET_ROOT/lib/promote.py" "$AET_LOCK_RESOLVED" "$AET_LOCK_COMMITTED" "$AET_COMPOSE" || die "promote failed"
     hw_bump "$AET_LOCK_RESOLVED"
     # proof: plain compose (no lock, no env file magic) now resolves the installed images
-    bash "$AET_ROOT/tests/lock_defaults_test.sh" >/dev/null 2>&1 && ok "compose defaults == versions.lock" || warn "tests/lock_defaults_test.sh reports drift"
+    local drift_test="$AET_ROOT/tests/lock_defaults_test.sh"
+    if [[ ! -f "$drift_test" ]]; then info "drift check skipped: this checkout has no lock-defaults test"
+    elif bash "$drift_test" >/dev/null 2>&1; then ok "compose defaults == versions.lock"
+    else warn "the lock-defaults test reports drift"
+    fi
     info "review with: git diff versions.lock docker-compose.yml   (commit by name, never git add -A)"
 }
 

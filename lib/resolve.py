@@ -10,7 +10,7 @@ strictly MAJOR.MINOR.PATCH (so no -rc/-beta/-nightly), or a registry tag of that
 The floating `latest` tag is only ever used to find a digest, and the digest is what we pin.
 
 Tests set AET_RESOLVE_FIXTURES=<dir>: every URL is then read from <dir>/<sanitised url> instead
-of the network (tests/resolve_test.sh).
+of the network.
 """
 import hashlib
 import json

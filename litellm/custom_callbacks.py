@@ -8,7 +8,7 @@ Lock contract (host script bin/aetulla-lock, mounted read-only at /locks): file 
 STALE_S (180 s; the owner touches it every 30 s), so a crashed owner cannot block the gateway forever. Policy: mode code -> fast/memory/review deferred, code allowed (it is the
 job's own model); mode voice (or an unreadable fresh lock) -> every alias deferred.
 Not covered, by design: Hermes talks to Ollama directly, and Mem0's EMBEDDER (nomic-embed-text, 0.3 GB) also goes to Ollama directly.
-CAPS must equal config.yaml's max_tokens (tests/litellm_caps_test.sh)."""
+CAPS must equal config.yaml's max_tokens."""
 import asyncio
 import json
 import os

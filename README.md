@@ -59,7 +59,9 @@ and open source (Apache-2.0). Some programs it uses have their own terms: see
    If a Mac offers to install "command line developer tools", accept, then run
    the lines again.
 4. It asks two questions. Press Enter to accept each suggested answer. (The
-   second is your timezone: type yours if the suggestion is wrong.)
+   first is a short name for your memories: lowercase letters, digits, `_` or
+   `-`, no spaces. The second is your timezone: type yours if the suggestion is
+   wrong.)
 5. Wait. The first time often takes 30 minutes or more, depending on your
    internet speed. While it waits for Open WebUI, the script prints a line
    about every 30 seconds. If it gives up after 45 minutes, wait until
@@ -202,7 +204,8 @@ These steps confirm it.
    existed — mem0 does not re-dimension an existing collection. Deleting it
    **erases the stored memory vectors**, so back up first. Mem0 creates the
    collection only when its client starts, so restart it after the delete; the
-   next write then creates the collection again:
+   next write then creates the collection again. To get the old vectors back
+   from that backup, see [Restoring a manual backup](#restoring-a-manual-backup):
    ```bash
    bin/aetulla backup all \
      && curl -fsS -K <(printf 'header = "api-key: %s"\n' "$(grep -m1 '^QDRANT_API_KEY=' .env | cut -d= -f2)") \
@@ -227,7 +230,7 @@ These steps confirm it.
    another sentence or a larger model.
 
 4. **Chat with memory.** Pick **Aetulla (Memory)** in Open WebUI. It has the
-   Mem0 filter (version 1.4.1) attached and Open WebUI's built-in memory
+   Mem0 filter attached and Open WebUI's built-in memory
    turned off. To add memory to another model, attach the filter under
    `Workspace → Models → [model] → Filters` and turn off that model's built-in
    Memory.
@@ -284,13 +287,112 @@ already in memory, or `~/.aetulla/owui-api-key` is missing, it prints
 |---|---|
 | `bin/aetulla up` | starts the core services by name, on the installed versions |
 | `bin/aetulla enable n8n` / `disable n8n` | turns the [optional n8n](#n8n-optional) on or off; its data is kept |
-| `bin/aetulla backup all` | backs up and verifies everything (or one of `webui`, `mem0`, `qdrant`, `n8n`) |
+| `bin/aetulla backup all` | backs up and verifies everything (or one of `webui`, `mem0`, `qdrant`, `n8n`). `rollback` cannot use these folders: [restore them by hand](#restoring-a-manual-backup) |
 | `bin/aetulla owui bootstrap` | creates the first Open WebUI admin and a restricted API key; never overwrites existing files. `setup.sh` runs it |
 | `bin/aetulla owui apply --dry-run` | shows how Open WebUI differs from `config/openwebui/*.json` |
 | `bin/aetulla owui apply` | backs up Open WebUI, then applies those settings, the filter code and the model list |
 
 Use `bin/aetulla up` rather than a bare `docker compose up`: the bare command
 also starts `litellm`, which cannot run without `LITELLM_MASTER_KEY`.
+
+### Restoring a manual backup
+
+`bin/aetulla backup` writes `manual-<time>-<target>` folders under
+`~/.aetulla/backups`. `bin/aetulla rollback` cannot use them (they hold no copy
+of the container images), so restore them by hand, on the Aetulla versions they were made with. What was written after the
+backup is lost in each part you restore. The folders do not contain `.env`.
+
+Run these in the `aetulla` folder, in one terminal. First pick the folder, save
+the current state and stop the two apps. Go on only if this ends with
+`BACKUP OK` and no error:
+
+```bash
+B="$HOME/.aetulla/backups/manual-YYYYMMDD-HHMMSS-all"
+LOCK="${AETULLA_HOME:-$HOME/.aetulla}/resolved.lock"; [ -f "$LOCK" ] || LOCK=versions.lock
+dc() { docker compose --env-file .env --env-file "$LOCK" "$@"; }
+bin/aetulla backup all && dc stop open-webui mem0
+```
+
+Then run the parts that your folder holds. Open WebUI (`webui.db`):
+
+```bash
+dc run --rm --no-deps -T --user 0 -v "${B}:/bk:ro" --entrypoint sh open-webui -c '
+  cd /app/backend/data && test -s /bk/webui.db && tar tzf /bk/webui-files.tgz >/dev/null &&
+  rm -rf webui.db-wal webui.db-shm uploads vector_db &&
+  cp /bk/webui.db webui.db && tar xzf /bk/webui-files.tgz && echo restored'
+```
+
+Mem0 (`mem0.db`):
+
+```bash
+dc run --rm --no-deps -T --user 0 -v "${B}:/bk:ro" --entrypoint sh mem0 -c '
+  test -s /bk/mem0.db && rm -f /data/openmemory.db-wal /data/openmemory.db-shm &&
+  cp /bk/mem0.db /data/openmemory.db && echo restored'
+```
+
+Memory vectors (the `qdrant` folder). Each collection in the backup replaces the
+current one. Change `6333` if you set `QDRANT_HTTP_PORT`:
+
+```bash
+KEY=$(grep -m1 '^QDRANT_API_KEY=' .env | cut -d= -f2)
+for f in "$B"/qdrant/*.snapshot; do
+  c=$(basename "$f" .snapshot)
+  curl -fsS -K <(printf 'header = "api-key: %s"\n' "$KEY") -X POST -F "snapshot=@$f" \
+    "http://127.0.0.1:6333/collections/$c/snapshots/upload?priority=snapshot&wait=true" && echo " $c restored" || echo "FAILED: $c"
+done
+```
+
+n8n (`n8n.db`; `.env` must still hold the same `N8N_ENCRYPTION_KEY`):
+
+```bash
+dc stop n8n
+dc run --rm --no-deps -T --user 0 -v "${B}:/bk:ro" --entrypoint sh n8n -c '
+  cd /home/node/.n8n && test -s /bk/n8n.db && tar tzf /bk/n8n-files.tgz >/dev/null &&
+  rm -f database.sqlite-wal database.sqlite-shm &&
+  cp /bk/n8n.db database.sqlite && chown node:node database.sqlite &&
+  tar xzf /bk/n8n-files.tgz && echo restored'
+```
+
+Finally start everything again and check it:
+
+```bash
+bin/aetulla up
+bin/aetulla status
+```
+
+## Stop, start, uninstall
+
+Run these in the `aetulla` folder.
+
+**Stop.** Your data is kept, and the services stay stopped after a restart of
+the computer. Ollama is a separate program and keeps running.
+
+```bash
+docker compose --profile '*' stop
+```
+
+**Start again.**
+
+```bash
+bin/aetulla up
+```
+
+**Remove everything.**
+
+> **Warning: this deletes all chats, memories and n8n workflows. It cannot be
+> undone.** Back up first with `bin/aetulla backup all` (add
+> `bin/aetulla backup n8n` if you turned n8n off), and copy `.env` somewhere
+> safe: it holds the key for your n8n credentials and is not in those backups.
+
+```bash
+docker compose --profile '*' down -v
+```
+
+This removes the containers, the network and the volumes. Add `--rmi all` to
+delete the images too. Three things stay: `~/.aetulla` (your backups, which
+contain your secrets and memories, and your sign-in file), the `aetulla` folder,
+and the Ollama models (`ollama list`, `ollama rm <model>`). Delete them yourself
+if you no longer want them.
 
 ## Voice (experimental, optional)
 

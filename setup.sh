@@ -70,30 +70,26 @@ detect_tz() {
     echo "${tz:-UTC}"
 }
 
+# Answers and stored values are checked BEFORE .env is written: .env is later `source`d, where a space aborts
+# setup and $(...) runs.
+valid_user_id() { local LC_ALL=C; [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]]; }   # a new answer
+# Already stored by an earlier install: capitals and dots work, and renaming would hide the stored memories.
+safe_stored_name() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+valid_tz() {
+    local LC_ALL=C zones=/usr/share/zoneinfo
+    [[ $1 == UTC ]] && return 0
+    [[ $1 =~ ^[A-Za-z][A-Za-z0-9_+/-]*$ && -f $zones/$1 && $(head -c4 "$zones/$1") == TZif ]] || return 1
+    # macOS ignores case in file names, the containers do not: the spelling must match exactly.
+    [[ -n $(cd -P "$zones" && find . -path "./$1") ]]
+}
+
 echo "=== Aetulla setup ==="
 echo ""
-
-# No controlling terminal (e.g. piped/CI/unattended run): skip prompts and
-# take every default rather than let `read` hit EOF, which under `set -e`
-# would kill the script before printing anything useful.
-if [[ -t 0 ]]; then
-    # ── Question 1/2: user id ───────────────────────────────────────────
-    read -r -p "Memory namespace / username [default_user]: " MEM0_USER_ID
-
-    # ── Question 2/2: timezone ──────────────────────────────────────────
-    DEFAULT_TZ=$(detect_tz)
-    read -r -p "Timezone [${DEFAULT_TZ}]: " TZ_INPUT
-
-else
-    warn "No interactive terminal detected — using defaults for all prompts."
-    DEFAULT_TZ=$(detect_tz)
-    MEM0_USER_ID=""
-    TZ_INPUT=""
-fi
 
 # Identity of this instance. A re-run keeps what the existing .env had (changing it would hide the stored memories);
 # a first install derives the memory namespace from the admin that bootstrap creates, and gets its own project name.
 prev() { [[ -f .env ]] && grep -m1 -E "^$1=" .env | cut -d= -f2- || true; }
+unquote() { local v=$1; v=${v#[\"\']}; v=${v%[\"\']}; printf '%s' "$v"; }
 legacy_project=$(basename "$PWD" | tr '[:upper:]' '[:lower:]')
 if [[ -f .env ]] || docker volume inspect "${legacy_project}_open-webui_data" >/dev/null 2>&1; then
     FIRST_INSTALL=0
@@ -101,18 +97,80 @@ else
     FIRST_INSTALL=1
 fi
 admin_email="${AETULLA_ADMIN_EMAIL:-admin@aetulla.local}"
-derived_id=$(printf '%s' "${admin_email%%@*}" | tr -cd 'A-Za-z0-9_-')
-MEM0_USER_ID="${MEM0_USER_ID:-$(prev MEM0_USER_ID)}"
+derived_id=$(printf '%s' "${admin_email%%@*}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-')
+valid_user_id "$derived_id" || derived_id=default_user
+
+if [[ -n "${QDRANT_COLLECTION:-}" ]] && ! safe_stored_name "$QDRANT_COLLECTION"; then
+    fail "QDRANT_COLLECTION in the environment may hold only letters, digits, '.', '_' and '-'. Nothing was changed."
+    exit 1
+fi
+stored_id=$(unquote "$(prev MEM0_USER_ID)")
+stored_collection=$(unquote "$(prev QDRANT_COLLECTION)")
+BAD_ID=0; BAD_COLLECTION=0
+if [[ -n "$stored_id" ]] && ! safe_stored_name "$stored_id"; then BAD_ID=1; fi
+if [[ -n "$stored_collection" ]] && ! safe_stored_name "$stored_collection"; then BAD_COLLECTION=1; fi
+
+# The default shown in [brackets] is exactly what Enter writes.
+if [[ $BAD_ID == 1 ]]; then DEFAULT_ID=$derived_id
+elif [[ -n "$stored_id" ]]; then DEFAULT_ID=$stored_id
+elif [[ $FIRST_INSTALL == 1 ]]; then DEFAULT_ID=$derived_id
+else DEFAULT_ID=default_user
+fi
+DEFAULT_TZ=$(detect_tz)
+if ! valid_tz "$DEFAULT_TZ"; then
+    warn "The detected timezone is not in /usr/share/zoneinfo: the default is UTC."
+    DEFAULT_TZ=UTC
+fi
+
+if [[ $BAD_ID == 1 ]]; then warn "MEM0_USER_ID in .env is not a usable name and will not be reused. Memories stored under it are not moved."; fi
+if [[ $BAD_COLLECTION == 1 ]]; then warn "QDRANT_COLLECTION in .env is not a usable name and will not be reused."; fi
+
+# ask PROMPT DEFAULT -> $answer. Ctrl-D ends setup before anything is written.
+ask() { read -r -p "$1 [$2]: " answer || { echo ""; fail "No answer. Nothing was changed."; exit 1; }; }
+
+# No controlling terminal (e.g. piped/CI/unattended run): skip prompts and
+# take every default rather than let `read` hit EOF, which under `set -e`
+# would kill the script before printing anything useful.
+if [[ -t 0 ]]; then
+    # ── Question 1/2: user id ───────────────────────────────────────────
+    while :; do
+        ask "Memory namespace / username" "$DEFAULT_ID"
+        if [[ -z "$answer" || "$answer" == "$DEFAULT_ID" ]]; then MEM0_USER_ID=$DEFAULT_ID; break; fi
+        MEM0_USER_ID=$(printf '%s' "$answer" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+        if valid_user_id "$MEM0_USER_ID"; then
+            [[ "$MEM0_USER_ID" == "$answer" ]] || warn "Using lowercase: ${MEM0_USER_ID}"
+            break
+        fi
+        fail "Use 1 to 32 characters: a-z, 0-9, '_' or '-', starting with a letter or digit. No spaces."
+    done
+
+    # ── Question 2/2: timezone ──────────────────────────────────────────
+    while :; do
+        ask "Timezone" "$DEFAULT_TZ"
+        TZ_VALUE="${answer:-$DEFAULT_TZ}"
+        valid_tz "$TZ_VALUE" && break
+        fail "Unknown timezone. Type UTC or a name like Europe/Lisbon (capitals matter)."
+    done
+else
+    if [[ $BAD_ID == 1 || $BAD_COLLECTION == 1 ]]; then
+        fail "Fix or remove those lines in .env, or run ./setup.sh in a terminal. Nothing was changed."
+        exit 1
+    fi
+    warn "No interactive terminal detected — using defaults for all prompts."
+    MEM0_USER_ID=$DEFAULT_ID
+    TZ_VALUE=$DEFAULT_TZ
+fi
+
 if [[ $FIRST_INSTALL == 1 ]]; then
-    MEM0_USER_ID="${MEM0_USER_ID:-${derived_id:-default_user}}"
     COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-aetulla}"
     AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-${COMPOSE_PROJECT_NAME}-}"
     QDRANT_COLLECTION="${QDRANT_COLLECTION:-openmemory_${MEM0_USER_ID}}"
 else
-    MEM0_USER_ID="${MEM0_USER_ID:-default_user}"
     COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(prev COMPOSE_PROJECT_NAME)}"
     AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(prev AETULLA_CTR_PREFIX)}"
-    QDRANT_COLLECTION="${QDRANT_COLLECTION:-$(prev QDRANT_COLLECTION)}"
+    # derived from the name: recomputed when either stored value was unusable
+    if [[ $BAD_ID == 1 || $BAD_COLLECTION == 1 ]]; then stored_collection="openmemory_${MEM0_USER_ID}"; fi
+    QDRANT_COLLECTION="${QDRANT_COLLECTION:-$stored_collection}"
 fi
 # n8n is optional (lib/profiles.sh). Decided BEFORE .env is rewritten; other profiles (voice) are carried over.
 source lib/profiles.sh
@@ -135,7 +193,6 @@ for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PO
     v="${!k:-$(prev "$k")}"
     if [[ -n "$v" ]]; then export "AET_SET_$k=$v"; fi
 done
-TZ_VALUE="${TZ_INPUT:-$DEFAULT_TZ}"
 
 echo ""
 echo "=== [1/6] Detecting Ollama host URL ==="
@@ -332,8 +389,7 @@ fi
 sleep 3  # let the inferred write from step 5 finish embedding
 # NOTE: GET /api/v1/memories/ (list_memories) has a known upstream serialization
 # bug (500 on every call — see README Troubleshooting). POST /filter builds
-# MemoryResponse objects manually and does not hit it; same fix as
-# scripts/test-mem0.sh.
+# MemoryResponse objects manually and does not hit it.
 RECALL_PAYLOAD=$(MEM0_USER_ID="$MEM0_USER_ID" python3 -c '
 import json, os
 print(json.dumps({"user_id": os.environ["MEM0_USER_ID"], "page": 1, "size": 5}))
