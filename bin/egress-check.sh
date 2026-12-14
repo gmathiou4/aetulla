@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# egress-check.sh [--minutes N]   (default 30)   Y-94
+# egress-check.sh [--minutes N]   (default 30)
 #
 # Proves the stack makes no telemetry / update-check calls. Unattended, no prompts:
 #   1. verified backup (bin/aetulla backup all; abort if it fails)
@@ -94,7 +94,7 @@ say "recreating: ${SERVICES[*]}"
 # via bin/aetulla: the installed versions (resolved.lock) and its downgrade guards, never the compose defaults
 up() { bin/aetulla up --recreate "${SERVICES[@]}" 2>&1; }
 if ! out=$(up); then
-    if grep -q 'ports are not available' <<<"$out"; then say "port race (Y-9): retrying once"; sleep 5; out=$(up) || { echo "$out" >&2; die "recreate failed twice"; }
+    if grep -q 'ports are not available' <<<"$out"; then say "port race: retrying once"; sleep 5; out=$(up) || { echo "$out" >&2; die "recreate failed twice"; }
     else echo "$out" >&2; die "recreate failed"; fi
 fi
 http200() { python3 -I -c 'import sys,urllib.request;sys.exit(0 if urllib.request.urlopen(sys.argv[1],timeout=5).status==200 else 1)' "$1" 2>/dev/null; }

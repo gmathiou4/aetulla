@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # aetulla — one command to update, roll back and inspect the My Aetulla stack.
 #   aetulla update [--channel latest|locked] [--dry-run] [--with-ollama] [--no-models]
-#                  [--only keepalive,build,playwright,n8n,open-webui,mem0,ollama,models,qdrant] [--yes] [--yes-big] [--qdrant-to X.Y.Z]
+#                  [--only keepalive,build,playwright,n8n,open-webui,mem0,ollama,models,qdrant,litellm] [--yes] [--yes-big] [--qdrant-to X.Y.Z]
 #                             backup -> (git) -> pinned images -> up -> health -> auto-rollback
 #                             --dry-run: show current -> target per component, change nothing
 #   aetulla rollback [DIR]    restore the newest (or given) backup and its previous images

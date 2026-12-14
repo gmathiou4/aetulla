@@ -1,5 +1,5 @@
 # Exact pins. ctranslate2/faster-whisper/cuBLAS/cuDNN are the combination validated
-# on RTX 5070 (sm_120) with the CUDA 12.8 base image. Don't bump one alone.
+# on an sm_120 GPU with the CUDA 12.8 base image. Don't bump one alone.
 ctranslate2==4.8.3
 faster-whisper==1.2.1
 nvidia-cublas-cu12==12.9.2.10

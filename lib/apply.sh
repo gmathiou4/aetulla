@@ -192,7 +192,7 @@ apply_health() { # apply_health COMPONENT -> 0 healthy; failures are listed in F
 
 # --- pre-checks (run after the new image is available, BEFORE anything is restarted) ----------
 # Open WebUI: Playwright pin must match, and the RAG embedding model must already be in the cache
-# (the container runs with HF_HUB_OFFLINE=1 once cached). If it is not, download it in a one-off
+# (the container runs with HF_HUB_OFFLINE=1 by default). If it is not, download it in a one-off
 # container with the network allowed — the real container's environment is never changed.
 pre_open_webui() {
     check_playwright_pin >>"$AET_LOG" 2>&1 || { bad "open-webui: Playwright pin mismatch (see log)"; return 1; }

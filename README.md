@@ -3,8 +3,8 @@
 # Aetulla
 
 Local-first AI stack: Open WebUI + Mem0/OpenMemory (long-term memory)
-+ Qdrant (vector store) + Playwright/Trafilatura (web
-extraction), with n8n (automation) as an [optional add-on](#n8n-optional).
++ Qdrant (vector store), with n8n (automation) as an
+[optional add-on](#n8n-optional).
 Chat/embedding models run on a **native host Ollama install** — not
 containerized.
 
@@ -184,7 +184,7 @@ These steps confirm it.
    docker compose ps
    bin/aetulla status
    ```
-   Expect 7 services, with `open-webui` and `mem0` showing `(healthy)`.
+   Expect 6 services (7 with n8n enabled, one more with the LiteLLM gateway), with `open-webui` and `mem0` showing `(healthy)`.
    `status` also runs the health checks and the chat probe (see
    [Updating](#updating)).
 
@@ -316,8 +316,9 @@ docker compose --profile voice up -d --no-deps stt tts
 published `mem0/openmemory-mcp` image, pinned by digest. Do not expect upstream
 fixes, including security fixes.
 
-`Dockerfile.mem0` applies five patches to that image at build time: four
-replaced files and one script (see the file headers for details).
+`Dockerfile.mem0` applies six patches to that image at build time: four
+replaced files and two scripts, one of which wires in `local_guard.py` (see
+the file headers for details).
 
 1. **Vector store and model defaults** (`memory.py.patched`). Upstream
    hardcodes OpenAI's 1536-dim embedder assumptions; patched to read
@@ -340,6 +341,9 @@ replaced files and one script (see the file headers for details).
    present are no longer pulled. It also turns thinking off, because a
    thinking model returned unparsable JSON. The build aborts if the upstream
    code no longer matches.
+6. **Local callers only** (`patch_mem0_api.py`, `local_guard.py`). The API has
+   no authentication, so CORS is removed and a request with a non-local `Host`
+   or `Origin` is refused (see [Local API security](#local-api-security)).
 
 `DATABASE_URL` uses a **4-slash** `sqlite:////data/openmemory.db` path
 (`sqlite:///relative` vs `sqlite:////absolute` — three vs four slashes
@@ -369,7 +373,7 @@ there if you want it back (`.env.example` lists the names).
 | `ENABLE_VERSION_UPDATE_CHECK=false` | Open WebUI | release check against `api.github.com` |
 | `PIP_DISABLE_PIP_VERSION_CHECK=1` | Open WebUI | `pip` asking `pypi.org` for a newer `pip` (it runs for a function's frontmatter requirements) |
 | `HF_HUB_OFFLINE=1` | Open WebUI | model checks and downloads from `huggingface.co` (see Known exceptions). An `.env` written by an earlier `setup.sh` says `0`. |
-| `ENABLE_OPENAI_API=false` | Open WebUI | the default OpenAI connection (`api.openai.com`); Aetulla uses Ollama only. **Fresh installs only; Y-16 brings it to existing installs** (it is a persistent setting). |
+| `ENABLE_OPENAI_API=false` | Open WebUI | the default OpenAI connection (`api.openai.com`); Aetulla uses Ollama only. A persistent setting: it applies on a fresh database; on an existing install change it in the admin UI. |
 | `LITELLM_TELEMETRY_DISABLED=true` | LiteLLM | LiteLLM's opt-in usage reporting (the old name `LITELLM_TELEMETRY` was never read in 1.111.1) |
 | `LITELLM_LOCAL_MODEL_COST_MAP=True` | LiteLLM | startup fetch of the model price map from `raw.githubusercontent.com` |
 | `LITELLM_LOCAL_BLOG_POSTS=True` | LiteLLM | blog feed fetch from `docs.litellm.ai` |
@@ -425,7 +429,7 @@ It takes a verified backup, starts a packet capture on the Docker VM's network, 
 drives chats (one that writes a memory, then a recall question) and a headless browser load of Open WebUI (plus an n8n
 page and browser load when n8n is enabled), then prints every DNS name and outbound connection made by a container, classified as telemetry / update-check / model-download / infra / other. Traffic that comes from Docker Desktop itself is listed separately and does not count.
 Exit code 0 means zero telemetry, zero update checks and nothing unexplained; 1 means findings; 2 means the check could not run.
-It deletes the test memory it creates. It needs bash 4 or newer, so it does not run with the bash 3.2 that ships with macOS.
+It deletes the test memory it creates. It runs with the bash 3.2 that ships with macOS.
 
 ## Troubleshooting
 
@@ -468,10 +472,8 @@ Settings → Web Search`, enable it and choose DuckDuckGo (no extra service
 needed). The `RAG_WEB_SEARCH_*` variables do not turn it on: the pinned Open
 WebUI version does not read them.
 
-**SearXNG.** Permanently disabled in this Kit — a WSL2 bind-mount issue at
-the runc level that isn't worth re-fighting. Don't attempt to re-enable the
-commented-out block in `docker-compose.yml` without reading its comment
-first.
+**SearXNG.** Disabled (a WSL2 bind-mount issue at the runc level); use
+DuckDuckGo.
 
 **Open WebUI RAG/web-search settings don't match what's in `.env`.** These
 settings are DB-authoritative (`webui.db`) once configured via the UI — env
