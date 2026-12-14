@@ -57,7 +57,20 @@ wait_for_openwebui() { # wait_for_openwebui CONTAINER MAX_SECONDS
     done
 }
 
-echo "=== ai-stack setup ==="
+# Default for the timezone question: the host's own zone, UTC when it cannot be read.
+detect_tz() {
+    local tz="" link
+    if [[ $(uname -s) == Darwin ]]; then
+        link=$(readlink /etc/localtime 2>/dev/null || true)
+        if [[ $link == *zoneinfo/* ]]; then tz=${link#*zoneinfo/}; fi
+    else
+        tz=$(head -n1 /etc/timezone 2>/dev/null || true)
+        if [[ -z $tz ]]; then tz=$(timedatectl show -p Timezone --value 2>/dev/null || true); fi
+    fi
+    echo "${tz:-UTC}"
+}
+
+echo "=== Aetulla setup ==="
 echo ""
 
 # No controlling terminal (e.g. piped/CI/unattended run): skip prompts and
@@ -68,12 +81,12 @@ if [[ -t 0 ]]; then
     read -r -p "Memory namespace / username [default_user]: " MEM0_USER_ID
 
     # ── Question 2/2: timezone ──────────────────────────────────────────
-    DEFAULT_TZ=$(cat /etc/timezone 2>/dev/null || echo "Europe/Prague")
+    DEFAULT_TZ=$(detect_tz)
     read -r -p "Timezone [${DEFAULT_TZ}]: " TZ_INPUT
 
 else
     warn "No interactive terminal detected — using defaults for all prompts."
-    DEFAULT_TZ=$(cat /etc/timezone 2>/dev/null || echo "Europe/Prague")
+    DEFAULT_TZ=$(detect_tz)
     MEM0_USER_ID=""
     TZ_INPUT=""
 fi
@@ -249,7 +262,7 @@ for i in $(seq 1 30); do
     sleep 2
 done
 
-# seed OpenMemory user via one inferred write (also primes the smoke test data)
+# One inferred write as a smoke test. mem0 itself creates the user MEM0_USER_ID when it starts.
 SEED_TEXT="Setup smoke-test fact: this user's memory namespace is ${MEM0_USER_ID}."
 # JSON built via python3's json.dumps, not manual string interpolation —
 # a username containing '"', '\', or other JSON-significant characters

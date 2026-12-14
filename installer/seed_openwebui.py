@@ -18,11 +18,9 @@ from pathlib import Path
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
 # mem0/mem0_store are always reachable by their compose service name from
-# any container on the ai-stack_default network, regardless of host OS —
-# unlike host.docker.internal (which the fixture's Valve class defaults use
-# as a *fallback*), this needs no OS detection and works identically on
-# WSL2/Docker Desktop/macOS/native Linux, and doesn't depend on the mem0/
-# mem0_store ports being reachable via the host network stack at all.
+# any container on the project's compose network. This needs no OS detection,
+# works the same on WSL2/Docker Desktop/macOS/native Linux, and does not depend
+# on the mem0/mem0_store ports being reachable through the host.
 MEM0_CONTAINER_URL = "http://mem0:8765"
 QDRANT_CONTAINER_URL = "http://mem0_store:6333"
 

@@ -52,6 +52,6 @@ litellm_settings:
   drop_params: false
   num_retries: 0
   telemetry: false
-  callbacks: custom_callbacks.proxy_handler_instance   # litellm/custom_callbacks.py: enforces the per-alias token cap (max_tokens below is only a default)
+  callbacks: custom_callbacks.proxy_handler_instance   # litellm/custom_callbacks.py: enforces the per-alias token cap (max_tokens above is only a default)
 router_settings:
   num_retries: 0

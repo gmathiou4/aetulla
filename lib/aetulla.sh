@@ -7,7 +7,7 @@
 #   * Never a bare `docker compose up`: services are always named (CORE_SERVICES).
 #   * Health checks are READ-ONLY (no memory writes). One exception: the chat probe sends ONE short chat
 #     through Open WebUI (too short to be stored), and only when its models are already resident.
-#   * Ollama is never upgraded or restarted; we only report if it is old.
+#   * Ollama is upgraded or restarted only by `update --with-ollama`; otherwise we only report if it is old.
 #   * No API keys needed, except the optional Open WebUI key file for the chat probe.
 #     Network is optional: offline => say so and exit 0.
 #   * bash 3.2 compatible (macOS): no associative arrays, no mapfile.
@@ -40,7 +40,7 @@ source "$AET_ROOT/lib/profiles.sh"
 # VERSIONED_SERVICES = the ones whose image comes from a registry.
 # OPTIONAL_SERVICES: managed (status, health, `update --channel latest`) ONLY while their container exists and runs; never started or required by `up`, `ensure_stack_up`,
 # rollback or versions_match_running. litellm moves into CORE_SERVICES + VERSIONED_SERVICES at the Mem0 switch (docs/model-study-2026-11/proposal/update-litellm.md).
-# litellm is CORE exactly when the user has opted in by setting LITELLM_MASTER_KEY in .env (this machine: always). The public kit's aliases name models only the owner has, so without
+# litellm is CORE exactly when the user has opted in by setting LITELLM_MASTER_KEY in .env. The aliases in litellm/config.yaml name models setup.sh does not install, so without
 # the opt-in the gateway must neither be started by `aetulla up` nor required by health/rollback; with it, it is part of the stack like any other service. Listed BEFORE mem0.
 # n8n is CORE exactly when its profile is on (lib/profiles.sh); otherwise it is never named to compose, so never started.
 set_services() {
@@ -174,7 +174,7 @@ preflight_light() {
 }
 preflight() {
     preflight_light
-    check_ollama || die "Ollama not reachable at $(ollama_url) (start it: sudo systemctl start ollama)"
+    check_ollama || die "Ollama not reachable at $(ollama_url) (start it: open the Ollama app, or on Linux: sudo systemctl start ollama)"
     mkdir -p "$AET_BACKUP_ROOT" && chmod 700 "$AET_BACKUP_ROOT" 2>/dev/null
     local free; free=$(df -Pk "$AET_BACKUP_ROOT" | awk 'NR==2{print $4}')
     (( free >= AET_MIN_FREE_KB )) || die "need >= 6 GB free in $AET_BACKUP_ROOT (have $((free/1024/1024)) GB)"

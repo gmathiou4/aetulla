@@ -1,8 +1,8 @@
 # Playwright server, built so the version is baked in at build time: nothing is
 # downloaded at runtime (the old `npx -y playwright@X run-server` needed network on
 # every container start, and its version lived in the run command, not the image).
-# PLAYWRIGHT_VERSION comes from the compose build arg; it is the ONLY place the
-# version is written in this repo (see x-playwright-version in docker-compose.yml).
+# PLAYWRIGHT_VERSION comes from the compose build arg (x-playwright-version in
+# docker-compose.yml); it must match versions.lock.
 ARG PLAYWRIGHT_VERSION
 FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble
 ARG PLAYWRIGHT_VERSION

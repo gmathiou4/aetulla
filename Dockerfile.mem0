@@ -1,4 +1,3 @@
-# ~/ai-stack/Dockerfile.mem0
 # Base is the mem0/openmemory-mcp:latest digest chosen by `aetulla update`:
 #   mem0/openmemory-mcp (digest: MEM0_BASE_DIGEST in docker-compose.yml / versions.lock)
 # Re-resolve and bump deliberately — never track :latest in a shipped Kit.
