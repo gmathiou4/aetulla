@@ -3,9 +3,10 @@
 # Aetulla
 
 Local-first AI stack: Open WebUI + Mem0/OpenMemory (long-term memory)
-+ Qdrant (vector store) + n8n (automation) + Playwright/Trafilatura (web
-extraction). Chat/embedding models run on a **native host Ollama install** —
-not containerized.
++ Qdrant (vector store) + Playwright/Trafilatura (web
+extraction), with n8n (automation) as an [optional add-on](#n8n-optional).
+Chat/embedding models run on a **native host Ollama install** — not
+containerized.
 
 Chats, memories and model inference stay on your machine. Installing needs
 internet: the first run downloads container images and the Ollama models. See
@@ -23,6 +24,8 @@ and open source (Apache-2.0). Some programs it uses have their own terms: see
 - Chat with you in your web browser.
 - Remember things you tell it, and use them in later chats.
 - Answer without sending your messages to an AI company.
+- Run automations with n8n, if you [turn it on](#n8n-optional). It is off by
+  default.
 
 **What you need**
 
@@ -119,9 +122,10 @@ failed because the 3B model extracted no fact from the installer's test
 sentence. In that case `setup.sh` ends with "finished with errors" although
 the stack is running; step 3 below checks memory by hand.
 
-**Re-running `setup.sh`** keeps your `N8N_ENCRYPTION_KEY`, memory username and
-instance settings (project name, ports, chat model). It asks for the timezone
-again, detects the Ollama URL again, and rewrites the rest of `.env` from the
+**Re-running `setup.sh`** keeps your `N8N_ENCRYPTION_KEY`, memory username,
+profiles (`COMPOSE_PROFILES`) and instance settings (project name, ports, chat
+model). If it finds n8n data from an earlier install, n8n stays enabled. It asks
+for the timezone again, detects the Ollama URL again, and rewrites the rest of `.env` from the
 template, so **other edits you made there are lost**. The old file is kept as
 `.env.bak.<timestamp>`. If `.env` itself is missing, a new key is generated and
 n8n cannot use its existing data: restore `.env` first. To just start an
@@ -129,12 +133,31 @@ installed stack, use `bin/aetulla up` and skip `setup.sh`. After
 `bin/aetulla update`, don't re-run setup.sh: it starts the versions pinned in
 this repo, which can be older than your updated data. Use `bin/aetulla up`.
 
+## n8n (optional)
+
+n8n is not installed or started by default. To turn it on (run in the `aetulla`
+folder):
+
+```bash
+bin/aetulla enable n8n
+```
+
+**Open n8n at <http://localhost:5678> and create the owner account IMMEDIATELY.
+Until you do, any website you visit could claim it and run code inside the
+stack.**
+
+`bin/aetulla disable n8n` stops and removes the container; your workflows stay
+in its Docker volume. An install that already has n8n data keeps n8n enabled
+after an update (`bin/aetulla up`). While n8n is disabled, `update`,
+`backup all` and `rollback` leave its data alone; `bin/aetulla backup n8n`
+still copies it.
+
 ## Port map
 
 | Service    | Host address (default)           | Purpose                                      |
 |------------|----------------------------------|----------------------------------------------|
 | open-webui | `127.0.0.1:3000`                 | Chat UI                                      |
-| n8n        | `127.0.0.1:5678`                 | Workflow automation                          |
+| n8n        | `127.0.0.1:5678`                 | Workflow automation; optional, off by default |
 | mem0       | `127.0.0.1:8765`                 | OpenMemory REST API                          |
 | mem0_store | `127.0.0.1:6333` / `127.0.0.1:6334` | Qdrant HTTP / gRPC                        |
 | litellm    | `127.0.0.1:4000`                 | Model gateway; only with `LITELLM_MASTER_KEY` set |
@@ -226,7 +249,7 @@ versions recorded there, even where this repo's `versions.lock` differs
 releases that this repo has not tested together, and also updates your Ollama
 models except the embedding model (skip that with `--no-models`). An update:
 
-1. **Backs up** the Open WebUI, Mem0 and n8n databases, their files, every
+1. **Backs up** the Open WebUI, Mem0 and (if enabled) n8n databases, their files, every
    Qdrant collection and `.env` to `~/.aetulla/backups`, and keeps the images
    built on your machine under backup tags (the newest 3 backups are kept; older
    ones are deleted with their tags). If the backup fails, nothing is changed. Backups contain your
@@ -260,6 +283,7 @@ already in memory, or `~/.aetulla/owui-api-key` is missing, it prints
 | Command | What it does |
 |---|---|
 | `bin/aetulla up` | starts the core services by name, on the installed versions |
+| `bin/aetulla enable n8n` / `disable n8n` | turns the [optional n8n](#n8n-optional) on or off; its data is kept |
 | `bin/aetulla backup all` | backs up and verifies everything (or one of `webui`, `mem0`, `qdrant`, `n8n`) |
 | `bin/aetulla owui bootstrap` | creates the first Open WebUI admin and a restricted API key; never overwrites existing files. `setup.sh` runs it |
 | `bin/aetulla owui apply --dry-run` | shows how Open WebUI differs from `config/openwebui/*.json` |
@@ -388,8 +412,8 @@ address too. What stops it:
 
 **Not covered:** `mem0` has **no authentication**, so any program on this computer, and any container in this stack,
 can read and delete memories. Keys travel over plain HTTP on this computer only. Open WebUI, n8n and the `voice`
-services do not check the `Host` header; create the n8n owner account before you use n8n. Do not expose any of these
-ports to a network.
+services do not check the `Host` header. n8n is off by default for that reason: if you turn it on, create its owner
+account immediately. Do not expose any of these ports to a network.
 
 ### Verify
 
@@ -398,8 +422,8 @@ bin/egress-check.sh --minutes 30
 ```
 
 It takes a verified backup, starts a packet capture on the Docker VM's network, recreates the running stack under capture (on the installed versions, with the same downgrade guards as `bin/aetulla up`),
-drives chats (one that writes a memory, then a recall question), an n8n page and a headless browser load of Open WebUI and
-n8n, then prints every DNS name and outbound connection made by a container, classified as telemetry / update-check / model-download / infra / other. Traffic that comes from Docker Desktop itself is listed separately and does not count.
+drives chats (one that writes a memory, then a recall question) and a headless browser load of Open WebUI (plus an n8n
+page and browser load when n8n is enabled), then prints every DNS name and outbound connection made by a container, classified as telemetry / update-check / model-download / infra / other. Traffic that comes from Docker Desktop itself is listed separately and does not count.
 Exit code 0 means zero telemetry, zero update checks and nothing unexplained; 1 means findings; 2 means the check could not run.
 It deletes the test memory it creates. It needs bash 4 or newer, so it does not run with the bash 3.2 that ships with macOS.
 

@@ -101,6 +101,21 @@ else
     AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(prev AETULLA_CTR_PREFIX)}"
     QDRANT_COLLECTION="${QDRANT_COLLECTION:-$(prev QDRANT_COLLECTION)}"
 fi
+# n8n is optional (lib/profiles.sh). Decided BEFORE .env is rewritten; other profiles (voice) are carried over.
+source lib/profiles.sh
+project="${COMPOSE_PROJECT_NAME:-$legacy_project}"
+profiles=$(profile_join "$(env_value .env COMPOSE_PROFILES)" "${COMPOSE_PROFILES:-}")
+N8N_ON=0
+if n8n_in_profiles .env; then
+    N8N_ON=1
+elif ! n8n_decided .env && n8n_data_exists "$project"; then
+    N8N_ON=1
+    profiles=$(profile_join "$profiles" n8n)
+    warn "n8n stays enabled: found its data (volume ${project}_n8n_data). No owner account yet? Create it as soon as setup ends."
+fi
+export AET_SET_AETULLA_N8N_DECIDED=1
+if [[ -n "$profiles" ]]; then export AET_SET_COMPOSE_PROFILES="$profiles"; fi
+
 # Written into .env when set (process environment): lets a second instance run beside another one.
 for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT \
          QDRANT_GRPC_PORT QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL; do
@@ -199,7 +214,8 @@ bash installer/pull_models.sh
 echo ""
 echo "=== [4/6] Bringing stack up ==="
 # Named services only (never a bare `up`); the LiteLLM gateway is started only if a key was configured.
-services=(mem0_store ollama-keepalive playwright web-extractor mem0 open-webui n8n)
+services=(mem0_store ollama-keepalive playwright web-extractor mem0 open-webui)
+if [[ $N8N_ON == 1 ]]; then services+=(n8n); fi
 if [[ -n "${LITELLM_MASTER_KEY:-}" ]]; then services+=(litellm); fi
 mkdir -p "${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}"     # else Docker creates the bind mount owned by root
 docker compose up -d --build "${services[@]}"
@@ -321,6 +337,7 @@ fi
 
 echo ""
 echo "======================================"
+if [[ $N8N_ON == 0 ]]; then echo "n8n (automation) is off. To turn it on: bin/aetulla enable n8n"; fi
 if [[ "$STATUS_OK" -eq 1 ]]; then
     echo -e "${GREEN}✅ Setup complete.${NC} Open http://localhost:${OPEN_WEBUI_PORT:-3000}, sign in with the account in ~/.aetulla/owui-admin."
 else

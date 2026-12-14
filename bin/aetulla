@@ -9,6 +9,7 @@
 #   aetulla up [--recreate SERVICE...]   start the core services (or recreate those) on resolved.lock's versions
 #   aetulla lock --promote    after a fully healthy run: versions.lock + compose defaults := what is installed
 #   aetulla backup <webui|mem0|qdrant|n8n|all>   backup AND verify; non-zero exit means do not change anything
+#   aetulla enable n8n | disable n8n             turn the optional n8n on or off (its data is always kept)
 #   aetulla owui bootstrap                       first admin + narrow API key (never overwrites; used by setup.sh)
 #   aetulla owui apply [--dry-run] [--only ...]  apply config/openwebui/*.json through Open WebUI's admin API
 # Env: AETULLA_BACKUP_DIR (default ~/.aetulla/backups)  AETULLA_BACKUP_KEEP (default 3)
@@ -25,7 +26,9 @@ case "${1:-}" in
     status)   cmd_status ;;
     up)       shift; cmd_up "$@" ;;
     backup)   shift; cmd_backup "$@" ;;
+    enable)   shift; cmd_enable "$@" ;;
+    disable)  shift; cmd_disable "$@" ;;
     owui)     shift; exec python3 -I "$AET_ROOT/lib/owui.py" "$@" ;;
     lock)     shift; cmd_lock "$@" ;;
-    *)        sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *)        sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
