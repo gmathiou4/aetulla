@@ -24,7 +24,7 @@ env_get() { # env_get FILE KEY [DEFAULT]
 AET_ROOT="${AET_ROOT:?AET_ROOT must be set by bin/aetulla}"
 AET_COMPOSE="$AET_ROOT/docker-compose.yml"
 AET_OVERRIDES=()         # compose override files, set during rollback (pins the previous images)
-AET_PROJECT="${COMPOSE_PROJECT_NAME:-$(env_get "$AET_ROOT/.env" COMPOSE_PROJECT_NAME "$(basename "$AET_ROOT" | tr '[:upper:]' '[:lower:]')")}"
+AET_PROJECT="${COMPOSE_PROJECT_NAME:-$(env_get "$AET_ROOT/.env" COMPOSE_PROJECT_NAME "$(basename "$AET_ROOT" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')")}"
 # Container names = prefix + service name. Callers pass SERVICE names; cn() turns them into container names.
 AET_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(env_get "$AET_ROOT/.env" AETULLA_CTR_PREFIX)}"
 cn() { echo "${AET_CTR_PREFIX}$1"; }
