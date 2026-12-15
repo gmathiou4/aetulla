@@ -111,12 +111,22 @@ setting_ok() { # setting_ok KEY VALUE
 SETTING_KEYS="COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT
     QDRANT_GRPC_PORT QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR
     AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL"
+# Which keys the caller set, recorded before setup assigns any of them itself: the error message names the real source.
+FROM_ENV=" "
+for k in $SETTING_KEYS COMPOSE_PROFILES; do
+    if [[ -n "${!k:-}" ]]; then FROM_ENV="$FROM_ENV$k "; fi
+done
 # check_settings [early]: the value setup would use (environment first, else the stored .env line) must pass its rule.
 # Nothing is written here. API keys are never printed. A stored collection is handled by the Y-131 code (it is replaced).
+# In the late pass a key setup filled in itself (stored value or derived default) is named as such, not as the environment.
 check_settings() {
     local k v src bad=0
     for k in $SETTING_KEYS COMPOSE_PROFILES; do
-        if [[ -n "${!k:-}" ]]; then v=${!k}; src="the environment"; else v=$(unquote "$(prev "$k")"); src=".env"; fi
+        if [[ $FROM_ENV == *" $k "* ]]; then v=${!k}; src="the environment"
+        else
+            v=$(unquote "$(prev "$k")"); src=".env"
+            if [[ -n "${!k:-}" && ${!k} != "$v" ]]; then v=${!k}; src="setup's derived value"; fi
+        fi
         [[ -n $v ]] || continue
         [[ $1 == early && $k == QDRANT_COLLECTION && $src == .env ]] && continue
         setting_ok "$k" "$v" && continue
@@ -219,8 +229,8 @@ if [[ $FIRST_INSTALL == 1 ]]; then
     AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-${COMPOSE_PROJECT_NAME}-}"
     QDRANT_COLLECTION="${QDRANT_COLLECTION:-openmemory_${MEM0_USER_ID}}"
 else
-    COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(prev COMPOSE_PROJECT_NAME)}"
-    AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(prev AETULLA_CTR_PREFIX)}"
+    COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(unquote "$(prev COMPOSE_PROJECT_NAME)")}"   # a hand-quoted "x" is x
+    AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(unquote "$(prev AETULLA_CTR_PREFIX)")}"
     # derived from the name: recomputed when either stored value was unusable
     if [[ $BAD_ID == 1 || $BAD_COLLECTION == 1 ]]; then stored_collection="openmemory_${MEM0_USER_ID}"; fi
     QDRANT_COLLECTION="${QDRANT_COLLECTION:-$stored_collection}"

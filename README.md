@@ -404,15 +404,20 @@ delete the images too. Then delete the two sign-in files. If they stay, a
 reinstall finds them, believes the admin exists, and creates none:
 
 ```bash
-rm -f ~/.aetulla/owui-admin ~/.aetulla/owui-api-key
+rm -f "${AETULLA_HOME:-$HOME/.aetulla}/owui-admin" "${AETULLA_HOME:-$HOME/.aetulla}/owui-api-key"
 ```
 
-`--rmi all` does not remove the copies of your images that every backup keeps for
-`rollback` (tags containing `aetulla-backup-`). To delete them too (this lists those of every
-Aetulla on this machine; add `| grep PREFIX` to keep another instance's):
+`--rmi all` does not remove the copies of your images that every update/rollback backup
+keeps for `rollback` (tags starting with `aetulla-backup-`). To delete them too, run this in
+the same folder. It asks compose for this instance's own image names and removes only the
+backup tags of exactly those images, so another Aetulla on this machine keeps its own:
 
 ```bash
-for t in $(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep ':aetulla-backup-'); do docker image rm "$t"; done
+docker compose --profile '*' config --images 2>/dev/null | sed 's/@.*//; s/:[^:/]*$//' | sort -u |
+  while read -r r; do
+    docker image ls --format '{{.Tag}}' "$r" | grep '^aetulla-backup-' |
+      while read -r t; do docker image rm "$r:$t"; done
+  done
 ```
 
 Three things stay: the rest of `~/.aetulla` (your backups, which contain your
