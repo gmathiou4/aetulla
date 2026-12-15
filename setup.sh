@@ -83,6 +83,55 @@ valid_tz() {
     [[ -n $(cd -P "$zones" && find . -path "./$1") ]]
 }
 
+# Instance settings (AET_SET_* below) get one rule per key, checked BEFORE .env is written. Nothing is escaped: a value that
+# does not match is refused, because .env is later `source`d (a space aborts setup, $(...) runs). Each rule is a plain
+# character class, so it behaves the same in bash 3.2 and on BSD tools.
+valid_port() { local LC_ALL=C; [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 )); }
+valid_model() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; }             # ollama name: qwen3:8b, hf.co/org/m:Q4
+valid_project() { local LC_ALL=C; [[ $1 =~ ^[a-z0-9][a-z0-9_-]*$ ]]; }                   # compose project name rules
+valid_prefix() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; }             # container-name characters
+valid_email() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; }
+valid_path() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9_./+@][A-Za-z0-9._/+@-]*$ ]]; }       # no space, quote, $, ;, `, ...
+valid_token() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9._~-]{1,255}$ ]]; }                  # API keys (setup generates 64 hex; 255 = the regex repeat limit of bash 3.2 and macOS)
+valid_profiles() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9*][A-Za-z0-9_.*-]*(,[A-Za-z0-9*][A-Za-z0-9_.*-]*)*$ ]]; }
+setting_ok() { # setting_ok KEY VALUE
+    case $1 in
+        COMPOSE_PROJECT_NAME) valid_project "$2" ;;
+        AETULLA_CTR_PREFIX) valid_prefix "$2" ;;
+        QDRANT_COLLECTION) safe_stored_name "$2" ;;
+        OPEN_WEBUI_PORT|N8N_PORT|MEM0_PORT|QDRANT_HTTP_PORT|QDRANT_GRPC_PORT|LITELLM_PORT) valid_port "$2" ;;
+        QDRANT_API_KEY|QDRANT_READ_ONLY_API_KEY) valid_token "$2" ;;
+        LLM_MODEL|KEEPALIVE_MODEL) valid_model "$2" ;;
+        AETULLA_LOCK_DIR|AETULLA_BACKUP_DIR) valid_path "$2" ;;
+        AETULLA_ADMIN_EMAIL) valid_email "$2" ;;
+        COMPOSE_PROFILES) valid_profiles "$2" ;;
+        *) return 1 ;;
+    esac
+}
+SETTING_KEYS="COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT
+    QDRANT_GRPC_PORT QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR
+    AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL"
+# check_settings [early]: the value setup would use (environment first, else the stored .env line) must pass its rule.
+# Nothing is written here. API keys are never printed. A stored collection is handled by the Y-131 code (it is replaced).
+check_settings() {
+    local k v src bad=0
+    for k in $SETTING_KEYS COMPOSE_PROFILES; do
+        if [[ -n "${!k:-}" ]]; then v=${!k}; src="the environment"; else v=$(unquote "$(prev "$k")"); src=".env"; fi
+        [[ -n $v ]] || continue
+        [[ $1 == early && $k == QDRANT_COLLECTION && $src == .env ]] && continue
+        setting_ok "$k" "$v" && continue
+        bad=1
+        case $k in
+            *_KEY) fail "$k (from $src) may hold only letters, digits, '.', '_', '~' and '-' (up to 255)." ;;
+            *) fail "$k (from $src) is not valid: $(printf '%q' "$v")" ;;
+        esac
+    done
+    if (( bad )); then
+        echo "  Nothing was changed. Fix the value, or remove that line from .env, then run ./setup.sh again."
+        exit 1
+    fi
+}
+
 echo "=== Aetulla setup ==="
 echo ""
 
@@ -90,7 +139,9 @@ echo ""
 # a first install derives the memory namespace from the admin that bootstrap creates, and gets its own project name.
 prev() { [[ -f .env ]] && grep -m1 -E "^$1=" .env | cut -d= -f2- || true; }
 unquote() { local v=$1; v=${v#[\"\']}; v=${v%[\"\']}; printf '%s' "$v"; }
-legacy_project=$(basename "$PWD" | tr '[:upper:]' '[:lower:]')
+# the folder name, normalised the way compose does it (lowercase, only a-z 0-9 _ -, no leading - or _): "Aetulla.Test" -> aetullatest
+legacy_project=$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')
+[[ -n $legacy_project ]] || legacy_project=aetulla
 if [[ -f .env ]] || docker volume inspect "${legacy_project}_open-webui_data" >/dev/null 2>&1; then
     FIRST_INSTALL=0
 else
@@ -109,6 +160,8 @@ stored_collection=$(unquote "$(prev QDRANT_COLLECTION)")
 BAD_ID=0; BAD_COLLECTION=0
 if [[ -n "$stored_id" ]] && ! safe_stored_name "$stored_id"; then BAD_ID=1; fi
 if [[ -n "$stored_collection" ]] && ! safe_stored_name "$stored_collection"; then BAD_COLLECTION=1; fi
+
+check_settings early     # a bad value is refused before any question is asked
 
 # The default shown in [brackets] is exactly what Enter writes.
 if [[ $BAD_ID == 1 ]]; then DEFAULT_ID=$derived_id
@@ -188,9 +241,14 @@ export AET_SET_AETULLA_N8N_DECIDED=1
 if [[ -n "$profiles" ]]; then export AET_SET_COMPOSE_PROFILES="$profiles"; fi
 
 # Written into .env when set (process environment): lets a second instance run beside another one.
-for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT \
-         QDRANT_GRPC_PORT QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL; do
-    v="${!k:-$(prev "$k")}"
+# Resolved values (project name, prefix, collection) and the profile list are checked here too, still before .env is written.
+if [[ -n "$profiles" ]] && ! valid_profiles "$profiles"; then
+    fail "COMPOSE_PROFILES is not valid: $(printf '%q' "$profiles"). Nothing was changed."
+    exit 1
+fi
+check_settings late
+for k in $SETTING_KEYS; do
+    v="${!k:-$(unquote "$(prev "$k")")}"
     if [[ -n "$v" ]]; then export "AET_SET_$k=$v"; fi
 done
 

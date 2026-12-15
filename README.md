@@ -342,6 +342,17 @@ for f in "$B"/qdrant/*.snapshot; do
 done
 ```
 
+No `qdrant` folder, but a `qdrant_data.tgz` file? Then the backup was made while the stack was stopped, and holds the
+whole Qdrant volume instead of snapshots. Restore it like this (it replaces everything in Qdrant). Next time, start the
+stack before `backup all` and you get the snapshot files above:
+
+```bash
+dc stop mem0_store
+dc run --rm --no-deps -T --user 0 -v "${B}:/bk:ro" --entrypoint sh mem0_store -c '
+  test -s /bk/qdrant_data.tgz && tar tzf /bk/qdrant_data.tgz >/dev/null &&
+  find /qdrant/storage -mindepth 1 -delete && tar xzf /bk/qdrant_data.tgz -C /qdrant/storage && echo restored'
+```
+
 n8n (`n8n.db`; `.env` must still hold the same `N8N_ENCRYPTION_KEY`):
 
 ```bash
@@ -389,10 +400,24 @@ docker compose --profile '*' down -v
 ```
 
 This removes the containers, the network and the volumes. Add `--rmi all` to
-delete the images too. Three things stay: `~/.aetulla` (your backups, which
-contain your secrets and memories, and your sign-in file), the `aetulla` folder,
-and the Ollama models (`ollama list`, `ollama rm <model>`). Delete them yourself
-if you no longer want them.
+delete the images too. Then delete the two sign-in files. If they stay, a
+reinstall finds them, believes the admin exists, and creates none:
+
+```bash
+rm -f ~/.aetulla/owui-admin ~/.aetulla/owui-api-key
+```
+
+`--rmi all` does not remove the copies of your images that every backup keeps for
+`rollback` (tags containing `aetulla-backup-`). To delete them too (this lists those of every
+Aetulla on this machine; add `| grep PREFIX` to keep another instance's):
+
+```bash
+for t in $(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep ':aetulla-backup-'); do docker image rm "$t"; done
+```
+
+Three things stay: the rest of `~/.aetulla` (your backups, which contain your
+secrets and memories), the `aetulla` folder, and the Ollama models (`ollama list`,
+`ollama rm <model>`). Delete them yourself if you no longer want them.
 
 ## Voice (experimental, optional)
 

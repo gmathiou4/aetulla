@@ -3,6 +3,8 @@
 # against fake docker/ollama/curl, typing answers through a pseudo-terminal: nothing real is touched.
 # usage: /bin/bash tests/setup_input_test.sh
 set -u
+# Y-184: run with an empty environment, so nothing from the caller's shell (LLM_MODEL, ports, ...) leaks into the runs.
+if [[ -z ${Y184_CLEAN:-} ]]; then exec env -i Y184_CLEAN=1 PATH="$PATH" HOME="${HOME:-/}" /bin/bash "${BASH_SOURCE[0]}" "$@"; fi
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 R=$T/repo; mkdir -p "$R" "$T/bin" "$T/home"
@@ -18,7 +20,7 @@ case "$1" in
     *) exit 0 ;;
 esac
 STUB
-printf '#!/bin/sh\nprintf "NAME\\nqwen3:8b x\\nnomic-embed-text:latest x\\n"\n' > "$T/bin/ollama"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/curl"
+printf '#!/bin/sh\nprintf "NAME\\nqwen3:8b x\\nqwen2.5:3b-instruct x\\nqwen2.5:14b-instruct x\\nhf.co/org/m:Q4_K_M x\\nnomic-embed-text:latest x\\n"\n' > "$T/bin/ollama"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/curl"
 chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH" HOME="$T/home" AETULLA_HOME="$T/home/.aetulla" FAKE_LOG="$T/calls.log"
 unset COMPOSE_PROFILES COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION AETULLA_ADMIN_EMAIL MEM0_USER_ID
@@ -136,6 +138,85 @@ env_file MEM0_USER_ID=John.Smith QDRANT_COLLECTION=openmemory_John.Smith; tty Jo
 check old-capitals-retyped "$(line MEM0_USER_ID)" John.Smith
 env_file 'MEM0_USER_ID="anna"' QDRANT_COLLECTION=openmemory_anna; tty "" ""
 check quoted-stored "$(ids)" "anna openmemory_anna"
+
+# --- Y-184: instance settings (AET_SET_*) are checked per key before .env is written ---
+fresh; LLM_MODEL='qwen3:8b x' notty
+check model-space-rejected "$RC $([[ -e "$R/.env" ]] && echo written || echo none) $(find "$R" -name '.env.bak*' | wc -l | tr -d ' ') $(reached_up)" "1 none 0 0"
+fresh; LLM_MODEL='qwen3:8b x' tty "" ""
+check bad-setting-asks-nothing "$RC $(grep -c ENV-AT-PROMPT "$T/setup.log")" "1 0"
+fresh; OPEN_WEBUI_PORT='$(touch PWNED)' notty
+check port-subst-rejected "$RC $(pwned) $([[ -e "$R/.env" ]] && echo written || echo none)" "1 no none"
+check recovers-after-bad-env-value "$(notty; echo "$RC $(reached_up) $(line LLM_MODEL)")" "$(echo "1 1 $(line LLM_MODEL)")"
+fresh; LLM_MODEL='qwen3:8b x' notty; notty
+check rerun-without-bad-value "$(reached_up) $(pwned)" "1 no"
+
+# key | one valid value | one invalid value (@T@ = scratch dir). Valid: written as given and setup goes on to `up`.
+# Invalid: exit 1, no .env, no backup copy, no `up`, nothing executed.
+while IFS='|' read -r k good bad; do
+    good=${good//@T@/$T}; bad=${bad//@T@/$T}
+    fresh; export "$k=$good"; notty
+    check "$k-valid" "$(reached_up) $(line "$k")" "1 $good"
+    fresh; export "$k=$bad"; notty
+    check "$k-invalid" "$RC $([[ -e "$R/.env" ]] && echo written || echo none) $(reached_up) $(pwned)" "1 none 0 no"
+    unset "$k"
+done <<'TABLE'
+COMPOSE_PROJECT_NAME|aet184|Bad Name
+AETULLA_CTR_PREFIX|aet184-|-bad
+QDRANT_COLLECTION|my_mem|a b
+OPEN_WEBUI_PORT|13000|$(touch PWNED)
+N8N_PORT|15678|0
+MEM0_PORT|18765|65536
+QDRANT_HTTP_PORT|16333|x
+QDRANT_GRPC_PORT|65535|1.5
+LITELLM_PORT|14000|-1
+QDRANT_API_KEY|abc123|a b
+QDRANT_READ_ONLY_API_KEY|def456|k;touch PWNED
+LLM_MODEL|qwen2.5:3b-instruct|qwen3:8b x
+KEEPALIVE_MODEL|hf.co/org/m:Q4_K_M|$(touch PWNED)
+AETULLA_LOCK_DIR|@T@/locks|/tmp/a b
+AETULLA_BACKUP_DIR|@T@/bk|/tmp/`touch PWNED`
+AETULLA_ADMIN_EMAIL|a.b@example.org|a b@c.d
+COMPOSE_PROFILES|voice|voice;x
+TABLE
+fresh; export QDRANT_API_KEY=$(printf 'k%.0s' {1..255}); notty
+check key-255-chars "$(reached_up)" 1
+fresh; export QDRANT_API_KEY=$(printf 'k%.0s' {1..256}); notty
+check key-256-chars "$RC $(reached_up)" "1 0"
+unset QDRANT_API_KEY
+fresh; AETULLA_ADMIN_EMAIL='x@y' notty
+check email-needs-domain "$RC $(reached_up)" "1 0"
+
+# --- empty is legitimate (an install from before the prefix existed has none) ---
+fresh; AETULLA_CTR_PREFIX= notty
+check empty-prefix-env "$(reached_up)" 1
+fresh; for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT QDRANT_GRPC_PORT \
+    QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL COMPOSE_PROFILES; do
+    export "$k="; done
+notty
+check all-empty "$(reached_up)" 1
+for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT QDRANT_GRPC_PORT \
+    QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL COMPOSE_PROFILES; do
+    unset "$k"; done
+# a stored .env shaped like an old pre-release install: empty prefix, no COMPOSE_PROFILES, no project name
+env_file COMPOSE_PROJECT_NAME= AETULLA_CTR_PREFIX= OPEN_WEBUI_PORT=3000 N8N_PORT=5678 MEM0_PORT=8765 QDRANT_HTTP_PORT=6333 \
+    QDRANT_GRPC_PORT=6334 LLM_MODEL=qwen2.5:14b-instruct MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna; notty
+check old-install-passes "$(reached_up) $(line AETULLA_CTR_PREFIX)|$(line LLM_MODEL)" "1 |qwen2.5:14b-instruct"
+
+# --- what setup itself produces must pass its own rules ---
+fresh; cp "$R/.env.example" "$R/.env"; notty
+check example-defaults-only "$(reached_up)" 1
+fresh; notty; first=$(reached_up); notty
+check own-env-passes-again "$first $(reached_up) $(line QDRANT_API_KEY | wc -c | tr -d ' ')" "1 1 65"   # setup's hex key: 64 chars + newline
+fresh; notty; printf '%s\n' "$(line COMPOSE_PROJECT_NAME)|$(line AETULLA_CTR_PREFIX)" > "$T/ident"
+check default-identity "$(cat "$T/ident")" "aetulla|aetulla-"
+
+# --- a folder name with capitals and a dot ---
+R0=$R; R=$T/Aetulla.Test; cp -R "$R0" "$R"
+fresh; notty
+check odd-folder-name "$(reached_up) $(line COMPOSE_PROJECT_NAME)" "1 aetulla"
+env_file QDRANT_API_KEY=a; notty
+check odd-folder-rerun "$(reached_up)" 1
+rm -rf "$R"; R=$R0
 
 echo "passed=$pass failed=$fail"
 [[ $fail -eq 0 ]]
