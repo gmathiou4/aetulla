@@ -146,7 +146,7 @@ fresh; LLM_MODEL='qwen3:8b x' tty "" ""
 check bad-setting-asks-nothing "$RC $(grep -c ENV-AT-PROMPT "$T/setup.log")" "1 0"
 fresh; OPEN_WEBUI_PORT='$(touch PWNED)' notty
 check port-subst-rejected "$RC $(pwned) $([[ -e "$R/.env" ]] && echo written || echo none)" "1 no none"
-check recovers-after-bad-env-value "$(notty; echo "$RC $(reached_up) $(line LLM_MODEL)")" "$(echo "1 1 $(line LLM_MODEL)")"
+check recovers-after-bad-env-value "$(notty; echo "$RC $(reached_up) $(line LLM_MODEL)")" "1 1 qwen3:8b"   # .env.example default
 fresh; LLM_MODEL='qwen3:8b x' notty; notty
 check rerun-without-bad-value "$(reached_up) $(pwned)" "1 no"
 
@@ -189,18 +189,28 @@ check email-needs-domain "$RC $(reached_up)" "1 0"
 # --- empty is legitimate (an install from before the prefix existed has none) ---
 fresh; AETULLA_CTR_PREFIX= notty
 check empty-prefix-env "$(reached_up)" 1
-fresh; for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT QDRANT_GRPC_PORT \
-    QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL COMPOSE_PROFILES; do
-    export "$k="; done
+# every instance setting setup checks: setup.sh's SETTING_KEYS plus COMPOSE_PROFILES (one list for both loops below)
+KEYS="COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT QDRANT_GRPC_PORT
+    QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL COMPOSE_PROFILES"
+fresh; for k in $KEYS; do export "$k="; done
 notty
 check all-empty "$(reached_up)" 1
-for k in COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT QDRANT_GRPC_PORT \
-    QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL COMPOSE_PROFILES; do
-    unset "$k"; done
+for k in $KEYS; do unset "$k"; done
 # a stored .env shaped like an old pre-release install: empty prefix, no COMPOSE_PROFILES, no project name
 env_file COMPOSE_PROJECT_NAME= AETULLA_CTR_PREFIX= OPEN_WEBUI_PORT=3000 N8N_PORT=5678 MEM0_PORT=8765 QDRANT_HTTP_PORT=6333 \
     QDRANT_GRPC_PORT=6334 LLM_MODEL=qwen2.5:14b-instruct MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna; notty
 check old-install-passes "$(reached_up) $(line AETULLA_CTR_PREFIX)|$(line LLM_MODEL)" "1 |qwen2.5:14b-instruct"
+
+# --- Y-187: a hand-quoted stored project name / prefix is read without its quotes (reached_up = passed; the stubs stop every run after `up`) ---
+env_file 'COMPOSE_PROJECT_NAME="ai-stack"' 'AETULLA_CTR_PREFIX="aet2-"' MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna; notty
+check quoted-project-prefix "$(reached_up) $(line COMPOSE_PROJECT_NAME)|$(line AETULLA_CTR_PREFIX)" "1 ai-stack|aet2-"
+env_file "COMPOSE_PROJECT_NAME='ai-stack'" "AETULLA_CTR_PREFIX=''" MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna; notty
+check single-quoted-project-empty-prefix "$(reached_up) $(line COMPOSE_PROJECT_NAME)|$(line AETULLA_CTR_PREFIX)" "1 ai-stack|"
+# the refusal names where the bad value came from
+env_file 'COMPOSE_PROJECT_NAME="Bad Name"' MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna; notty
+check bad-stored-names-env-file "$RC $(grep -c 'COMPOSE_PROJECT_NAME (from .env)' "$T/setup.log")" "1 1"
+fresh; COMPOSE_PROJECT_NAME='Bad Name' notty
+check bad-env-names-environment "$RC $(grep -c 'COMPOSE_PROJECT_NAME (from the environment)' "$T/setup.log")" "1 1"
 
 # --- what setup itself produces must pass its own rules ---
 fresh; cp "$R/.env.example" "$R/.env"; notty
