@@ -192,7 +192,7 @@ elif url.endswith("/api/v1/memories/"):
     body = json.loads(args[args.index("-d") + 1])
     log("post " + json.dumps(body, sort_keys=True))
     log("url " + url)
-    found = re.search(r"AetullaTest([A-Za-z0-9]+) notebook", body["text"])
+    found = re.search(r"AetullaTest([A-Za-z0-9]+)", body["text"])
     marker = found.group(1) if found else "NONE"
     with open(marker_file, "w") as f:
         f.write(marker)

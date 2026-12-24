@@ -165,17 +165,18 @@ check end-first-untouched "$(cat "$(admin aetulla)" "$(key aetulla)" | cksum)" "
 
 # --- both probes look up the same key file ---
 checkout Aetulla.Test
-chat_lookup() { ( set +u; export AET_ROOT="$C"; set -o pipefail; source "$C/lib/aetulla.sh"; chat_key_file ) 2>&1; }
+chat_lookup() { ( set +u; export AET_ROOT="$C"; set -o pipefail; source "$C/lib/aetulla.sh"; chat_key_file ) 2>&1 | tail -n1; }
 egress_lookup() { # the real assignment line of bin/egress-check.sh
     ( ROOT=$C; die() { echo "DIE $*"; exit 2; }
-      eval "$(grep '^KEY_FILE=' "$C/bin/egress-check.sh")"; echo "${KEY_FILE:-}" ) 2>&1
+      eval "$(grep '^KEY_FILE=' "$C/bin/egress-check.sh")"; echo "${KEY_FILE:-}" ) 2>&1 | tail -n1
 }
 both() { check "$1-chat" "$(chat_lookup)" "$2"; check "$1-egress" "$(egress_lookup)" "$2"; }
 
 export HOME="$T/probe-home"
+export AETULLA_OWUI_URL=http://127.0.0.1:9
 S=$HOME/.aetulla
 mkdir -p "$S/instances/aetullatest"
-echo sk-shared > "$S/owui-api-key"      # no sign-in file: the lookup has nothing to verify and contacts no server
+echo sk-shared > "$S/owui-api-key"      # nothing answers at this address, so the key cannot be verified and is not used
 both unverified-legacy "$S/instances/aetullatest/owui-api-key"
 echo legacy > "$S/instances/aetullatest/owui-legacy"
 both verified-legacy "$S/owui-api-key"

@@ -52,6 +52,10 @@ class Server:
             return {"role": user["role"], "token": body["email"]}
         if path == "/api/v1/auths/sessions":
             return {"token": token, "session_id": "s"}
+        if path == "/api/models":                # with an API key: only a key of this server is accepted
+            if token not in [u["key"] for u in self.users.values() if u["key"]]:
+                raise owui.OwuiError("not authenticated", 401)
+            return {"data": []}
         if path.startswith("/api/v1/auths/sessions/"):
             return {}
         if path == "/api/v1/auths/admin/config":
@@ -250,13 +254,27 @@ class Accounts(unittest.TestCase):
 
     def test_key_file_reports_shared_files_that_do_not_fit(self):
         before = self.old_files()
-        for server in (Server("old@example.test", password="other"), Server("old@example.test", key="sk-other"),
+        for server in (Server("old@example.test", key="sk-other"), Server("old@example.test", password="other", key="sk-other"),
                        Server()):
             self.assertEqual(self.run_cli(server, "key-file"), 0, self.output)
             self.assertIn("older sign-in files not verified", self.output)
             self.assertIn(self.scoped("owui-api-key"), self.output)
             self.assertFalse(os.path.exists(self.scoped("owui-legacy")))
             self.assertEqual(self.snapshot(), before)
+
+    def test_old_key_that_works_is_used_without_the_old_password(self):
+        before = self.old_files()                  # the password was changed in the browser since
+        self.assertEqual(self.run_cli(Server("old@example.test", password="changed"), "key-file"), 0, self.output)
+        self.assertEqual(self.output.strip(), self.shared("owui-api-key"))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_old_key_without_a_sign_in_file(self):
+        self.put(self.shared("owui-api-key"), "sk-old\n")
+        self.assertEqual(self.run_cli(Server("old@example.test"), "key-file"), 0, self.output)
+        self.assertEqual(self.output.strip(), self.shared("owui-api-key"))
+        self.assertEqual(self.run_cli(Server("new@example.test", key="sk-other"), "key-file", project="two"), 0, self.output)
+        self.assertIn("older sign-in files not verified", self.output)
+        self.assertIn(self.scoped("owui-api-key", "two"), self.output)
 
     def test_only_a_proven_mismatch_drops_a_verified_marker(self):
         self.old_files()

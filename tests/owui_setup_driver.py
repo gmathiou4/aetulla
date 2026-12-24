@@ -81,7 +81,7 @@ def run_owui(checkout: str, args: list) -> int:
                 self.signup_fault = "rejected"
 
         def call(self, method, path, body=None, token=None):
-            if path == "/api/models":           # only apply asks for it
+            if path == "/api/models" and not str(token).startswith("sk-"):      # apply asks with its session, not with a key
                 if fault == "apply":
                     raise owui.OwuiError("GET /api/models: HTTP 500", 500)
                 return {"data": []}

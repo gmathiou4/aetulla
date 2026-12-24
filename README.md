@@ -156,10 +156,13 @@ model). If it finds n8n data from an earlier install, n8n stays enabled. It asks
 for the timezone again, detects the Ollama URL again, and rewrites the rest of `.env` from the
 template, so **other edits you made there are lost**. The old file is kept as
 `.env.bak.<timestamp>`. If `.env` itself is missing, a new key is generated and
-n8n cannot use its existing data: restore `.env` first. To just start an
-installed stack, use `bin/aetulla up` and skip `setup.sh`. After
-`bin/aetulla update`, don't re-run setup.sh: it starts the versions pinned in
-this repo, which can be older than your updated data. Use `bin/aetulla up`.
+n8n cannot use its existing data: restore `.env` first. A Mem0 filter you edited
+in Open WebUI, its other settings and its on/off switch stay as they are. If
+mem0 does not start in time, setup still creates your account, skips the memory
+check and ends with an error: run it again. To just start an installed stack,
+use `bin/aetulla up` and skip `setup.sh`. After `bin/aetulla update`, don't
+re-run setup.sh: it starts the versions pinned in this repo, which can be older
+than your updated data. Use `bin/aetulla up`.
 
 ## Sign-in and credentials
 

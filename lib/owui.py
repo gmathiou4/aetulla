@@ -41,6 +41,8 @@ import urllib.request
 import warnings
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))      # python3 -I leaves the script folder out
+import filter_sync  # noqa: E402
 
 # config/openwebui/admin.json uses Open WebUI's config keys; the admin API uses these form fields.
 ADMIN_FIELDS = {
@@ -318,6 +320,9 @@ def plan_functions(api, root, env, spec):
         live = api("GET", path)
         if live["content"].rstrip() == content.rstrip():
             continue
+        if fid == "mem0_memory" and filter_sync.decide(live["content"], content) == 4:
+            print(f"! function {fid}: edited, its code is left as it is", file=sys.stderr)
+            continue
         version = lambda text: (re.search(r"^version:\s*(\S+)", text, re.M) or [None, "?"])[1]
 
         def run(path=path, fid=fid, live=live, content=content):
@@ -583,9 +588,18 @@ def adopt_legacy(root: str, environ) -> None:
     legacy, admin = paths["legacy"], paths["scoped"][0]
     if (environ.get("AETULLA_OWUI_KEY_FILE") or not legacy or os.path.exists(legacy_marker(paths))
             or os.path.exists(admin) or os.path.exists(pending_file(admin))
-            or not all(os.path.exists(p) for p in legacy)):
+            or not os.path.exists(legacy[1])):
         return
     env = settings_env(root, environ.get("AETULLA_HOME") or os.path.expanduser("~/.aetulla"))
+    with open(legacy[1], encoding="utf-8") as f:
+        key = f.readline().strip()
+    try:                                    # the key alone is proof enough: the password may have changed since
+        Client(base_url(env)).call("GET", "/api/models", token=key)
+        write_new(legacy_marker(paths), "legacy\n")
+        return
+    except OwuiError as e:
+        if e.code not in (401, 403) or not os.path.exists(legacy[0]):
+            raise
     with admin_session(Client(base_url(env)), *read_admin(legacy[0])) as api:
         if not key_matches(api, legacy[1]):
             raise OwuiError(f"{legacy[1]} is not the API key of the account in {legacy[0]}")

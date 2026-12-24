@@ -4,7 +4,7 @@ Seed Open WebUI's webui.db with the Mem0 filter function and a
 memory-enabled model entry, on a fresh install where no admin account
 exists yet (so the authenticated REST API isn't usable).
 
-Idempotent: safe to re-run, uses INSERT OR REPLACE keyed on id.
+Idempotent: safe to re-run. A filter that is already there keeps its code, its on/off state and its other settings.
 
 Usage: python3 seed_openwebui.py --db /path/to/webui.db --llm-model qwen3:8b
 """
@@ -37,8 +37,7 @@ def seed_function(con: sqlite3.Connection, fixture: dict, valves: dict):
         INSERT INTO function (id, user_id, name, type, content, meta, valves, is_active, is_global, updated_at, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
-            content=excluded.content, meta=excluded.meta, valves=excluded.valves,
-            is_active=1, updated_at=excluded.updated_at
+            valves=json_patch(coalesce(function.valves, '{}'), excluded.valves), updated_at=excluded.updated_at
         """,
         (
             fixture["id"],

@@ -393,10 +393,11 @@ for i in $(seq 1 30); do
 done
 
 if [[ "$MEM0_READY" -eq 0 ]]; then
-    fail "mem0 readiness timeout after 30 attempts on port ${MEM0_PORT:-8765}"
-    exit 1
+    fail "mem0 readiness timeout after 30 attempts on port ${MEM0_PORT:-8765}. Setup continues without the memory check; run ./setup.sh again later."
+    STATUS_OK=0
+else
+    ok "mem0 is ready on port ${MEM0_PORT:-8765}"
 fi
-ok "mem0 is ready on port ${MEM0_PORT:-8765}"
 
 # mem0_filter MARKER [SEARCH_QUERY]: page 1 of this user's memories. Prints "<total> yes|no" (is MARKER in an
 # item's content). Fails on an HTTP or connection error and on a malformed answer.
@@ -428,7 +429,7 @@ print(total, "yes" if found else "no")
 
 # One inferred write as a smoke test, read back in step 6. mem0 itself creates the user MEM0_USER_ID when it starts.
 MARKER=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
-SEED_TEXT="My favourite colour for my AetullaTest${MARKER} notebook is green."
+SEED_TEXT="I own a test notebook that is named AetullaTest${MARKER}."
 # JSON built via python3's json.dumps, not manual string interpolation —
 # a username containing '"', '\', or other JSON-significant characters
 # can't corrupt the request body.
@@ -437,7 +438,9 @@ import json, os
 print(json.dumps({"user_id": os.environ["MEM0_USER_ID"], "text": os.environ["SEED_TEXT"], "infer": True}))
 ')
 SEED_ACCEPTED=0
-if ! baseline=$(mem0_filter "$MARKER"); then
+if (( ! MEM0_READY )); then
+    warn "memory check skipped: mem0 is not ready"
+elif ! baseline=$(mem0_filter "$MARKER"); then
     fail "OpenMemory memory check failed: no valid baseline from /api/v1/memories/filter, nothing was written"
     STATUS_OK=0
 else
