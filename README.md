@@ -344,6 +344,14 @@ the replaced Qdrant data is kept in the backup folder. `docker image prune -a`
 deletes the images kept for rollback, and rollback then refuses to run. The Ollama program itself
 is left alone unless you pass `--with-ollama` (Linux with systemd only).
 
+**Mem0 filter.** `up` and `update` install a newer Mem0 filter from your
+checkout. Its settings and on/off state are kept, and Open WebUI is backed up
+first. A filter you edited is left as it is, with a warning. One exception: a
+filter older than 1.4.1 that sends no Qdrant key cannot be checked for edits, so
+it is replaced, and your copy is in that backup. If you update from a release
+with Mem0 filter 1.4.2 or older on the locked channel, run `bin/aetulla up` once
+afterwards to install the new filter.
+
 **Chat probe.** `status` and `update` finish by sending one short message
 through Open WebUI, the same path a user takes. It is too short to be stored as
 a memory. The probe never loads a model: if the chat or embedding model is not

@@ -106,7 +106,12 @@ apply_init() {
 # Mem0 Filter inside the (new) open-webui container, with its saved valves, on a stored memory used as
 # the query, and require that inlet() actually injected that memory. Read-only: one embed + one Qdrant
 # search; outlet() (the write path) is never called. rc 3 = nothing stored yet (cannot verify) = pass.
+# A filter the user switched off is not run at all.
 hc_filter_recall() {
+    local s
+    s=$(filter_state) || return 1
+    hc_filter "$s" || return 1
+    [[ "$s" == 1 ]] || { echo "Mem0 filter is disabled: recall check skipped"; return 0; }
     docker exec -i "$(cn open-webui)" python3 - <<'PY'
 import asyncio, inspect, json, sqlite3, requests
 db = sqlite3.connect("file:/app/backend/data/webui.db?mode=ro", uri=True)
@@ -180,6 +185,7 @@ apply_health() { # apply_health COMPONENT -> 0 healthy; failures are listed in F
         n8n)         wait_for n8n 180 http200 "http://127.0.0.1:$(env_get "$env" N8N_PORT 5678)/healthz"
                      wait_for n8n-data 60 hc_n8n_data ;;
         open-webui)  wait_for open-webui 300 hc_openwebui; wait_for mem0-filter 30 hc_filter
+                     filter_off_notice
                      wait_for filter-recall 120 hc_filter_recall
                      if [[ $AET_CHAT_BASELINE == ok ]]; then chat_check 60; fi ;;
         mem0)        wait_for mem0 120 http200 "http://127.0.0.1:$(env_get "$env" MEM0_PORT 8765)/docs"
@@ -488,7 +494,7 @@ apply_litellm_if_installed() { # apply_litellm_if_installed CUR_VERSION CUR_DIGE
 update_apply_latest() {
     echo "Aetulla update (channel: latest)"
     preflight_light
-    net_ok || { ok "offline — update check skipped. Nothing was changed."; return 0; }
+    net_ok || { ok "offline — update check skipped. No service versions were changed."; filter_deferred_notice; return 0; }
     preflight; git_mode; apply_init
     ensure_stack_up          # stopped after a reboot/prune: start it on the locked versions first (not "pre-state unreadable")
     info "GitHub API: $(res github-rate || echo unknown)"

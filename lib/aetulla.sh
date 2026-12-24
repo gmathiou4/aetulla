@@ -666,8 +666,38 @@ async def main():
         await b.close()
 asyncio.run(main())'
 }
-hc_filter() { # Mem0 Filter row still active in webui.db (read-only open)
-    docker exec "$(cn open-webui)" python3 -c 'import sqlite3,sys;r=sqlite3.connect("file:/app/backend/data/webui.db?mode=ro",uri=True).execute("select is_active from function where id=?",("mem0_memory",)).fetchone();sys.exit(0 if r and r[0]==1 else 1)'
+filter_state() { # prints the Mem0 filter's active flag (0 or 1); fails if missing, invalid or unreadable (read-only open)
+    docker exec "$(cn open-webui)" python3 -c '
+import sqlite3, sys
+try:
+    r = sqlite3.connect("file:/app/backend/data/webui.db?mode=ro", uri=True).execute("select is_active from function where id=?", ("mem0_memory",)).fetchone()
+except sqlite3.Error as e:
+    sys.exit(f"cannot read the Mem0 filter in webui.db: {e}")
+if r is None or r[0] not in (0, 1):
+    sys.exit("the mem0_memory function is missing or its active flag is invalid")
+print(int(r[0]))'
+}
+AET_FILTER_STATE=""       # the flag before this run changed anything; empty = unknown
+# Call directly, never inside $(...): the variable must survive. The first value wins, so a nested cmd_up keeps it.
+capture_filter_state() {
+    [[ -z "$AET_FILTER_STATE" ]] || return 0
+    is_running open-webui || return 0
+    local s
+    # not fatal: a missing row must not stop `up` or `update`, and hc_filter reports it afterwards
+    if s=$(filter_state); then AET_FILTER_STATE=$s
+    else warn "the Mem0 filter's on/off state is unknown: a change to it cannot be detected"; fi
+}
+hc_filter() { # hc_filter [STATE] : a filter the user switched off is healthy; one that changed during this run is not
+    local s=${1:-}
+    [[ -n "$s" ]] || s=$(filter_state) || return 1
+    [[ -z "$AET_FILTER_STATE" || "$s" == "$AET_FILTER_STATE" ]] ||
+        { echo "the Mem0 filter's active flag changed from $AET_FILTER_STATE to $s"; return 1; }
+}
+filter_off_notice() { # a switched-off filter is healthy, but wait_for hides a passing check's output: say it here
+    local s
+    # safe to drop the error: hc_filter already reports a missing or unreadable filter
+    s=$(filter_state 2>/dev/null) || return 0
+    [[ "$s" != 0 ]] || warn "the Mem0 filter is switched off: chats do not recall or store memories"
 }
 hc_recall() { # embed fixed string -> Qdrant points/search -> HTTP 200 and 768-dim vector
     local o coll q
@@ -726,21 +756,33 @@ local_auth_prepare() { # sets AUTH_CHANGED=1 when the memory services must be re
     AUTH_CHANGED=1
 }
 
-# The Mem0 filter lives in webui.db: an old copy sends no key and recall would stop.
-local_auth_filter() { # local_auth_filter [--no-backup]   (--no-backup: right after a restore from a backup)
-    qd_auth_declared && is_running open-webui || return 0
-    local c rc=0; c=$(cn open-webui)
+# The Mem0 filter lives in webui.db, so a newer release has to be written there.
+local_auth_filter() { # local_auth_filter [--no-backup]   (--no-backup: only for do_rollback, right after a restore)
+    local restore=0 mode=(--upgrade)
+    if [[ "${1:-}" == --no-backup ]]; then
+        # restored data stays as it was, except that an old filter must send the Qdrant key
+        qd_auth_declared || return 0
+        restore=1; mode=()
+    fi
+    is_running open-webui || return 0
+    local c rc=0 digest run; c=$(cn open-webui)
     docker cp "$AET_ROOT/lib/filter_sync.py" "$c:/tmp/filter_sync.py" >/dev/null &&
         docker cp "$AET_ROOT/openwebui/functions/mem0_memory.py" "$c:/tmp/mem0_memory.py" >/dev/null || { bad "cannot copy the filter into open-webui"; return 1; }
-    docker exec "$c" python3 /tmp/filter_sync.py /app/backend/data/webui.db /tmp/mem0_memory.py --check || rc=$?
+    # ${mode[@]+...}: bash 3.2 with set -u rejects an empty array
+    run=(docker exec "$c" python3 /tmp/filter_sync.py /app/backend/data/webui.db /tmp/mem0_memory.py ${mode[@]+"${mode[@]}"})
+    digest=$("${run[@]}" --check) || rc=$?
     case $rc in
         0) return 0 ;;
-        4) warn "memory recall needs that change to work"; return 0 ;;
+        4) warn "your Mem0 filter was left as it is: see the warning above"; return 0 ;;
         3) ;;
         *) bad "cannot read the Mem0 filter in webui.db"; return 1 ;;
     esac
-    [[ "${1:-}" == --no-backup ]] || "$AET_ROOT/bin/aetulla" backup webui || { bad "backup failed — filter not changed"; return 1; }
-    docker exec "$c" python3 /tmp/filter_sync.py /app/backend/data/webui.db /tmp/mem0_memory.py
+    if (( ! restore )); then
+        [[ $digest =~ ^[0-9a-f]{64}$ ]] || { bad "no valid fingerprint of the Mem0 filter — filter not changed"; return 1; }
+        "$AET_ROOT/bin/aetulla" backup webui || { bad "backup failed — filter not changed"; return 1; }
+        run+=(--expected "$digest")
+    fi
+    "${run[@]}" || { bad "the Mem0 filter was not updated"; return 1; }
 }
 
 hc_litellm() { http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" LITELLM_PORT 4000)/health/liveliness"; }
@@ -765,6 +807,7 @@ health_all() { # sets FAILED
     if (( N8N_ON )); then wait_for n8n 120 http200 "$(n8n_url)/healthz"
     else info "n8n: disabled (optional; turn on with bin/aetulla enable n8n)"; fi
     wait_for mem0-filter      30  hc_filter
+    filter_off_notice
     wait_for memory-recall    90  hc_recall
     health_optional
     [[ ${#FAILED[@]} -eq 0 ]]
@@ -1072,8 +1115,9 @@ cmd_up() {
         (( ${#svcs[@]} )) || return 0                  # an empty list would recreate EVERY service
         dc up -d --force-recreate --no-deps "${svcs[@]}"
     else
+        capture_filter_state      # a running WebUI: before it can be recreated
         local_auth_prepare
-        dc up -d "${CORE_SERVICES[@]}" && local_auth_filter && dc ps
+        dc up -d "${CORE_SERVICES[@]}" && capture_filter_state && local_auth_filter && dc ps
     fi
 }
 
@@ -1195,6 +1239,7 @@ cmd_update() {
     if (( AET_DRYRUN )); then update_dry_run; return; fi
     preflight_light
     n8n_reconcile
+    capture_filter_state
     local_auth_prepare
     if (( AUTH_CHANGED )); then
         dc up -d --no-deps mem0_store mem0 open-webui >/dev/null || die "could not recreate the memory services — run bin/aetulla up"
@@ -1203,11 +1248,29 @@ cmd_update() {
     if [[ $AET_CHANNEL == latest ]]; then update_apply_latest; else update_apply_pins; fi
 }
 
+filter_deferred_notice() { # offline update: a stopped WebUI was skipped, say so
+    is_running open-webui || warn "open-webui is stopped: local Mem0 filter synchronization is deferred until 'bin/aetulla up'"
+}
+
+# After the new containers start: write the checked-out release's filter, before the health checks.
+# Here a stopped or unready WebUI is a failure: local_auth_filter alone would skip it and look successful.
+update_sync_filter() {
+    is_running open-webui || { bad "open-webui is not running — the Mem0 filter was not synchronized"; return 1; }
+    FAILED=()
+    wait_for open-webui 240 hc_openwebui || return 1
+    capture_filter_state      # a stack that was stopped has no baseline yet
+    local_auth_filter
+}
+
 # Legacy apply path = channel locked: install exactly what docker-compose.yml / versions.lock pin.
 update_apply_pins() {
     echo "Aetulla update (channel: locked)"
     preflight_light
-    if ! net_ok; then ok "offline — update check skipped. Nothing was changed."; return 0; fi
+    if ! net_ok; then
+        ok "offline — update check skipped. No service versions were changed."
+        filter_deferred_notice
+        return 0
+    fi
     preflight
     git_mode
     local target_ref="" cur_tag="" latest
@@ -1242,6 +1305,7 @@ update_apply_pins() {
     local owui_new=0
     [[ "$(ctr_image open-webui)" == "$(compose_image open-webui)" ]] || { owui_new=1; chat_baseline; }
     dc up -d "${CORE_SERVICES[@]}" >/dev/null 2>&1 || { bad "compose up failed"; do_rollback "$bk"; return 1; }
+    update_sync_filter || { bad "Mem0 filter synchronization failed"; do_rollback "$bk"; return 1; }
     N8N_RESET=""
     health_all
     if [[ $owui_new == 1 && $AET_CHAT_BASELINE == ok ]]; then chat_check 60; fi
