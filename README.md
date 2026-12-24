@@ -191,6 +191,55 @@ or of `mem0_store`, before exposing either anywhere (see
 The LiteLLM aliases in `litellm/config.yaml` point at models `setup.sh` does
 not install. Edit that file before you set `LITELLM_MASTER_KEY`.
 
+## Connecting your own tools
+
+Scripts, Hermes and n8n need an API key to call Qdrant. Get it with
+`bin/aetulla credentials`; your tools never need to read `.env`.
+
+```bash
+bin/aetulla credentials
+```
+
+This prints the read-only key (same as `bin/aetulla credentials qdrant-ro`).
+Use `bin/aetulla credentials qdrant`, which prints the full-access key, only for
+tools that must write or delete.
+The key is sent in the `api-key` header. The read-only key can read every
+collection: there is no per-user isolation. Run these in the `aetulla` folder.
+
+List the collections with curl (the key stays out of curl's arguments):
+
+```bash
+KEY=$(bin/aetulla credentials qdrant-ro) \
+  && curl -fsS -K <(printf 'header = "api-key: %s"\n' "$KEY") "http://127.0.0.1:6333/collections"
+```
+
+To give a script the key as `QDRANT_READ_ONLY_API_KEY` (bash or zsh), use a
+subshell so it does not stay in your terminal. Replace `./my-tool.sh`:
+
+```bash
+(
+  stmt=$(bin/aetulla credentials qdrant-ro --export) || exit 1
+  eval "$stmt"
+  ./my-tool.sh
+)
+```
+
+- **Hermes and other tools:** put the printed value in the tool's own secret
+  setting. Do not write it into source files, and fetch it again if it changes.
+- **n8n (inside this stack):** use the URL `http://mem0_store:6333` (always `6333`
+  here). Store the key in an n8n credential, not in the workflow: the Qdrant
+  node's own credential, or Header Auth with the name `api-key` for the HTTP
+  Request node.
+- **Other ports (tools on this computer):** if you set `QDRANT_HTTP_PORT` in `.env`,
+  use that number instead of `6333`.
+- **Memory API:** the Qdrant key gives raw access to the stored vectors. To work
+  with memories, a tool can use the mem0 REST API on `http://127.0.0.1:8765` (or
+  your `MEM0_PORT`) instead. It has no authentication, so it needs no key and
+  any caller can also write and delete. `bin/aetulla credentials mem0` exits with
+  an error. Aetulla does not support connecting over MCP.
+- **Keep the key private:** do not use these commands with shell tracing
+  (`set -x`) on, and do not export the key from your shell profile.
+
 ## First-run checklist
 
 `setup.sh` already seeds the memory user, the Mem0 filter and the chat model.
@@ -211,8 +260,8 @@ These steps confirm it.
    ```bash
    COL=$(grep -m1 '^QDRANT_COLLECTION=' .env | cut -d= -f2)
    COL=${COL:-openmemory_default}
-   KEY=$(grep -m1 '^QDRANT_READ_ONLY_API_KEY=' .env | cut -d= -f2)
-   curl -s -K <(printf 'header = "api-key: %s"\n' "$KEY") "http://127.0.0.1:6333/collections/$COL" | python3 -m json.tool | grep -A2 '"vectors"'
+   KEY=$(bin/aetulla credentials qdrant-ro) \
+     && curl -s -K <(printf 'header = "api-key: %s"\n' "$KEY") "http://127.0.0.1:6333/collections/$COL" | python3 -m json.tool | grep -A2 '"vectors"'
    ```
    Expect `"size": 768` (or whatever `EMBED_DIMS` you set). If it shows the
    wrong size, your embedder model changed after the collection already
@@ -223,7 +272,8 @@ These steps confirm it.
    from that backup, see [Restoring a manual backup](#restoring-a-manual-backup):
    ```bash
    bin/aetulla backup all \
-     && curl -fsS -K <(printf 'header = "api-key: %s"\n' "$(grep -m1 '^QDRANT_API_KEY=' .env | cut -d= -f2)") \
+     && KEY=$(bin/aetulla credentials qdrant) \
+     && curl -fsS -K <(printf 'header = "api-key: %s"\n' "$KEY") \
           -X DELETE "http://127.0.0.1:6333/collections/$COL" \
      && docker compose restart mem0
    ```
@@ -251,6 +301,10 @@ These steps confirm it.
    Memory.
 
 ## Updating
+
+External tools that call Qdrant need an `api-key` header. Run
+`bin/aetulla credentials qdrant-ro` for read-only access. See
+[Connecting your own tools](#connecting-your-own-tools).
 
 ```bash
 bin/aetulla update --dry-run            # show current -> target, change nothing
@@ -306,6 +360,7 @@ already in memory, or `~/.aetulla/owui-api-key` is missing, it prints
 | `bin/aetulla owui bootstrap` | creates the first Open WebUI admin and a restricted API key; never overwrites existing files. `setup.sh` runs it |
 | `bin/aetulla owui apply --dry-run` | shows how Open WebUI differs from `config/openwebui/*.json` |
 | `bin/aetulla owui apply` | backs up Open WebUI, then applies those settings, the filter code and the model list |
+| `bin/aetulla credentials [qdrant\|qdrant-ro\|mem0] [--export]` | prints a Qdrant API key (default: read-only); see [Connecting your own tools](#connecting-your-own-tools) |
 
 Use `bin/aetulla up` rather than a bare `docker compose up`: the bare command
 also starts `litellm`, which cannot run without `LITELLM_MASTER_KEY`.
@@ -349,7 +404,7 @@ Memory vectors (the `qdrant` folder). Each collection in the backup replaces the
 current one. Change `6333` if you set `QDRANT_HTTP_PORT`:
 
 ```bash
-KEY=$(grep -m1 '^QDRANT_API_KEY=' .env | cut -d= -f2)
+KEY=$(bin/aetulla credentials qdrant) &&
 for f in "$B"/qdrant/*.snapshot; do
   c=$(basename "$f" .snapshot)
   curl -fsS -K <(printf 'header = "api-key: %s"\n' "$KEY") -X POST -F "snapshot=@$f" \
@@ -548,6 +603,8 @@ Already off inside the Open WebUI image, so not repeated: `SCARF_NO_ANALYTICS`, 
 - **Voice services.** `stt` and `tts` (optional, experimental `voice` profile) are not exercised by `egress-check` yet. `HF_HUB_DISABLE_TELEMETRY` on `stt` is set but not capture-verified.
 
 ### Local API security
+
+To give your own tools a key, see [Connecting your own tools](#connecting-your-own-tools).
 
 `mem0` and Qdrant listen on `127.0.0.1` only, but a web page you visit runs in your browser and can reach that
 address too. What stops it:
