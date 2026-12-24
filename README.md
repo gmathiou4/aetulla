@@ -57,26 +57,34 @@ and open source (Apache-2.0). Some programs it uses have their own terms: see
    Also set Docker Desktop → Settings → Resources → Memory to about 3 GB.
    If a Mac offers to install "command line developer tools", accept, then run
    the lines again.
-4. It asks two questions. Press Enter to accept each suggested answer. (The
-   first is a short name for your memories: lowercase letters, digits, `_` or
-   `-`, no spaces. The second is your timezone: type yours if the suggestion is
-   wrong.)
-5. Wait. The first time often takes 30 minutes or more, depending on your
+4. It asks for a short name for your memories (lowercase letters, digits, `_`
+   or `-`, no spaces). Press Enter to accept the suggestion.
+5. It asks for your timezone. Press Enter, or type yours if the suggestion is
+   wrong.
+6. Wait. The first time often takes 30 minutes or more, depending on your
    internet speed. While it waits for Open WebUI, the script prints a line
    about every 30 seconds. If it gives up after 45 minutes, wait until
    `docker ps` shows Open WebUI as healthy and run `./setup.sh` again.
+   Do not create an account in the browser while setup is running.
+7. Setup then shows your sign-in email and asks you to choose a password. Type
+   it, press Enter, then type it again. Nothing appears while you type: that is
+   normal. The email looks like `admin@aetulla-….local`. It is only your
+   sign-in name on this computer: it needs no inbox, and no mail is sent to it.
+   If you stop here by mistake, run `./setup.sh` again.
 
 **Start using it**
 
-1. Open <http://localhost:3000> in your browser.
-2. To see your sign-in email (first line) and password (second line), run:
-   ```bash
-   cat ~/.aetulla/owui-admin
-   ```
-3. The model **Aetulla (Memory)** is already selected. Type and start chatting.
+1. When setup ends, look above for **Open WebUI sign-in**. It shows the
+   address and the email.
+2. Open that address in your browser (normally <http://localhost:3000>).
+3. Enter that email and the password you chose. If your browser offers saved
+   sign-ins, pick only the one with exactly this email. If none matches, type
+   both yourself.
+4. The model **Aetulla (Memory)** is already selected. Type and start chatting.
 
-Today setup takes a few terminal commands; a one-click installer is planned. If
-something goes wrong, see the technical [Install](#install) and
+If setup says the sign-in is not set up, follow the message it printed. For a
+forgotten password, see [Sign-in and credentials](#sign-in-and-credentials). If
+something else goes wrong, see the technical [Install](#install) and
 [Troubleshooting](#troubleshooting) sections.
 
 ## Prerequisites
@@ -99,7 +107,8 @@ cd aetulla
 ./setup.sh
 ```
 
-`setup.sh` asks two questions (memory username, timezone) and then does the
+`setup.sh` asks for a memory username and a timezone, later for a password for
+a new Open WebUI account, and does the
 rest: detects the Ollama URL, writes `.env` with a fresh `N8N_ENCRYPTION_KEY`,
 pulls the models (`qwen3:8b` and `nomic-embed-text`), builds and starts the
 stack, creates the Open WebUI admin account, applies the settings in
@@ -108,8 +117,9 @@ stack, creates the Open WebUI admin account, applies the settings in
 minutes for Open WebUI's first start; change that with
 `AETULLA_SETUP_WAIT_SECONDS`.
 
-When it finishes, open <http://localhost:3000> and sign in with the account in
-`~/.aetulla/owui-admin` (line 1 email, line 2 password).
+When it finishes, open the address shown under **Open WebUI sign-in** and sign
+in with the email shown there (see
+[Sign-in and credentials](#sign-in-and-credentials)).
 
 **Smaller chat model.** Set `LLM_MODEL` for the run:
 
@@ -139,7 +149,8 @@ If the check fails, the message says where:
   `seed write failed` or `recall check failed`: mem0 failed the write or the new
   memory did not show up. Check `docker compose logs mem0`.
 
-**Re-running `setup.sh`** keeps your `N8N_ENCRYPTION_KEY`, memory username,
+**Re-running `setup.sh`** keeps your Open WebUI account and password, your
+`N8N_ENCRYPTION_KEY`, memory username,
 profiles (`COMPOSE_PROFILES`) and instance settings (project name, ports, chat
 model). If it finds n8n data from an earlier install, n8n stays enabled. It asks
 for the timezone again, detects the Ollama URL again, and rewrites the rest of `.env` from the
@@ -149,6 +160,48 @@ n8n cannot use its existing data: restore `.env` first. To just start an
 installed stack, use `bin/aetulla up` and skip `setup.sh`. After
 `bin/aetulla update`, don't re-run setup.sh: it starts the versions pinned in
 this repo, which can be older than your updated data. Use `bin/aetulla up`.
+
+## Sign-in and credentials
+
+**Where they are stored.** In `~/.aetulla/instances/<project>/`, where
+`<project>` is the Compose project name (`COMPOSE_PROJECT_NAME`, or else the
+folder name):
+
+| File | Content |
+|---|---|
+| `owui-admin` | line 1 email, line 2 password |
+| `owui-api-key` | the API key the chat and egress checks use |
+| `owui-admin.pending` | only while a sign-up is not confirmed; `bin/aetulla owui bootstrap` settles it |
+| `owui-legacy` | only on an older install that uses the shared files (below) |
+
+**The password is stored as plain text**, in a file only your user account can
+read (mode 600). `setup.sh` and `bin/aetulla owui apply` sign in with it to set
+up Open WebUI, so do not reuse a password from another service. If you forget
+it, open `owui-admin` in a text editor and read line 2. If you change the
+password in Open WebUI, change line 2 too, or those commands cannot sign in.
+
+**The email.** A new account gets a random `admin@aetulla-….local` address, so
+two installs do not share one. To choose your own for a new account, run
+`AETULLA_ADMIN_EMAIL=you@example.local ./setup.sh`.
+
+**Without a terminal** (an unattended run), the password is random. It is line 2
+of `owui-admin`.
+
+**Older installs** have `owui-admin` and `owui-api-key` directly in
+`~/.aetulla/`. `bin/aetulla owui bootstrap` uses them only after it has signed
+in to this Open WebUI with them, and does not change them. `bin/aetulla status`
+and `update` do the same check before they use the key. A new install does not
+use them.
+
+**Overrides**, set in the environment (not in `.env`) every time you run
+`setup.sh` or `bin/aetulla`:
+
+- `AETULLA_HOME` set to another folder than `~/.aetulla`: the files are
+  directly in that folder.
+- `AETULLA_OWUI_KEY_FILE`: another path for the API key file.
+
+**To start over** for one install, see **Remove everything** under
+[Stop, start, uninstall](#stop-start-uninstall).
 
 ## n8n (optional)
 
@@ -355,7 +408,9 @@ afterwards to install the new filter.
 **Chat probe.** `status` and `update` finish by sending one short message
 through Open WebUI, the same path a user takes. It is too short to be stored as
 a memory. The probe never loads a model: if the chat or embedding model is not
-already in memory, or `~/.aetulla/owui-api-key` is missing, it prints
+already in memory, or the API key file
+(`~/.aetulla/instances/<project>/owui-api-key`, see
+[Sign-in and credentials](#sign-in-and-credentials)) is missing, it prints
 `SKIPPED, NOT VERIFIED` instead of passing.
 
 ### Other commands
@@ -365,7 +420,7 @@ already in memory, or `~/.aetulla/owui-api-key` is missing, it prints
 | `bin/aetulla up` | starts the core services by name, on the installed versions |
 | `bin/aetulla enable n8n` / `disable n8n` | turns the [optional n8n](#n8n-optional) on or off; its data is kept |
 | `bin/aetulla backup all` | backs up and verifies everything (or one of `webui`, `mem0`, `qdrant`, `n8n`). `rollback` cannot use these folders: [restore them by hand](#restoring-a-manual-backup) |
-| `bin/aetulla owui bootstrap` | creates the first Open WebUI admin and a restricted API key; never overwrites existing files. `setup.sh` runs it |
+| `bin/aetulla owui bootstrap` | creates the first Open WebUI admin and a restricted API key; never overwrites existing sign-in or key files. `setup.sh` runs it |
 | `bin/aetulla owui apply --dry-run` | shows how Open WebUI differs from `config/openwebui/*.json` |
 | `bin/aetulla owui apply` | backs up Open WebUI, then applies those settings, the filter code and the model list |
 | `bin/aetulla credentials [qdrant\|qdrant-ro\|mem0] [--export]` | prints a Qdrant API key (default: read-only); see [Connecting your own tools](#connecting-your-own-tools) |
@@ -478,12 +533,22 @@ docker compose --profile '*' down -v
 ```
 
 This removes the containers, the network and the volumes. Add `--rmi all` to
-delete the images too. Then delete the two sign-in files. If they stay, a
-reinstall finds them, believes the admin exists, and creates none:
+delete the images too. Then delete the sign-in files of this install only. If
+they stay, a reinstall finds them, believes the admin exists, and creates none.
+Run this in the same folder:
 
 ```bash
-rm -f "${AETULLA_HOME:-$HOME/.aetulla}/owui-admin" "${AETULLA_HOME:-$HOME/.aetulla}/owui-api-key"
+P=${COMPOSE_PROJECT_NAME:-$(grep -m1 '^COMPOSE_PROJECT_NAME=' .env | cut -d= -f2 | tr -d "\"'")}
+[ -n "$P" ] || P=$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')
+P=${P:-aetulla}
+H=${AETULLA_HOME:-$HOME/.aetulla}; H=${H%/}
+if [ "$H" != "$HOME/.aetulla" ]; then D=$H; else D=$H/instances/$P; fi
+rm -f "$D/owui-admin" "$D/owui-admin.pending" "$D/owui-api-key" "$D/owui-legacy"
 ```
+
+If you set `AETULLA_OWUI_KEY_FILE`, delete that file too. Leave the shared
+`owui-admin` and `owui-api-key` of an older install in `~/.aetulla/`: another
+install may use them.
 
 `--rmi all` does not remove the copies of your images that every update/rollback backup
 keeps for `rollback` (tags starting with `aetulla-backup-`). To delete them too, run this in
@@ -714,6 +779,32 @@ curl -sS -X POST http://127.0.0.1:8765/api/v1/memories/filter \
 ```
 `setup.sh` uses this endpoint for its
 own memory check (see **The memory check** under [Install](#install)).
+
+## Release acceptance walkthrough
+
+Do this by hand before a release, on Linux, WSL2 and macOS. The automated tests
+use a fake Open WebUI and do not replace it. Use someone who was not involved in
+the change, and only the beginner section above. Record each platform as passed,
+failed or not tested.
+
+1. **First install.** On a machine without an earlier Aetulla, follow the
+   beginner section. The browser sign-in must succeed on the first submission.
+   Save the password in the browser.
+2. **Second install.** Clone the same release into another folder and run:
+   ```bash
+   COMPOSE_PROJECT_NAME=second OPEN_WEBUI_PORT=3001 N8N_PORT=5679 MEM0_PORT=8766 \
+     QDRANT_HTTP_PORT=6433 QDRANT_GRPC_PORT=6434 ./setup.sh
+   ```
+   Both installs use the versions pinned in the release. In the **same browser
+   profile**, sign in to the second one. It must succeed on the first
+   submission, with an email that differs from the first. Then sign out of the
+   first install and sign in again.
+3. **Reruns.** Run `./setup.sh` again in both folders. It must not ask for a
+   password. Sign-in email, password, memory username, ports, chats and
+   memories must be the same as before.
+4. **Offline.** Disconnect the network. In both installs, sign out, sign in,
+   chat with **Aetulla (Memory)**, and run `bin/aetulla owui bootstrap` in each
+   folder. All must work.
 
 ## Third-party components
 

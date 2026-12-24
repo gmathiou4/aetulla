@@ -146,7 +146,7 @@ echo "=== Aetulla setup ==="
 echo ""
 
 # Identity of this instance. A re-run keeps what the existing .env had (changing it would hide the stored memories);
-# a first install derives the memory namespace from the admin that bootstrap creates, and gets its own project name.
+# a first install takes "admin" (or the name in AETULLA_ADMIN_EMAIL) as memory namespace, and gets its own project name.
 prev() { [[ -f .env ]] && grep -m1 -E "^$1=" .env | cut -d= -f2- || true; }
 unquote() { local v=$1; v=${v#[\"\']}; v=${v%[\"\']}; printf '%s' "$v"; }
 # the folder name, normalised the way compose does it (lowercase, only a-z 0-9 _ -, no leading - or _): "Aetulla.Test" -> aetullatest
@@ -157,8 +157,9 @@ if [[ -f .env ]] || docker volume inspect "${legacy_project}_open-webui_data" >/
 else
     FIRST_INSTALL=1
 fi
-admin_email="${AETULLA_ADMIN_EMAIL:-admin@aetulla.local}"
-derived_id=$(printf '%s' "${admin_email%%@*}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-')
+# The generated sign-in email is random, so it never names the memory namespace.
+derived_id=${AETULLA_ADMIN_EMAIL:-admin}
+derived_id=$(printf '%s' "${derived_id%%@*}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-')
 valid_user_id "$derived_id" || derived_id=default_user
 
 if [[ -n "${QDRANT_COLLECTION:-}" ]] && ! safe_stored_name "$QDRANT_COLLECTION"; then
@@ -195,6 +196,7 @@ ask() { read -r -p "$1 [$2]: " answer || { echo ""; fail "No answer. Nothing was
 # take every default rather than let `read` hit EOF, which under `set -e`
 # would kill the script before printing anything useful.
 if [[ -t 0 ]]; then
+    echo "Later, setup asks you to choose a password for Open WebUI (only if it has no account yet)."
     # ── Question 1/2: user id ───────────────────────────────────────────
     while :; do
         ask "Memory namespace / username" "$DEFAULT_ID"
@@ -517,14 +519,14 @@ else
 fi
 
 # Admin account, restricted API key and settings as code: no clicks in the web UI. Existing files are never
-# overwritten. rc 3 = users already exist and ~/.aetulla/owui-admin is missing (a re-run on an old install).
+# overwritten. rc 3 = the sign-in could not be completed; bootstrap says why and how to finish.
 owui_rc=0
 bin/aetulla owui bootstrap || owui_rc=$?
 if [[ $owui_rc -eq 0 ]]; then
     if bin/aetulla owui apply; then ok "Open WebUI settings applied from config/openwebui/"
     else fail "applying config/openwebui/ failed"; STATUS_OK=0; fi
 elif [[ $owui_rc -eq 3 ]]; then
-    warn "settings not applied: see the message above"
+    warn "settings not applied: follow the message above, then run: bin/aetulla owui apply"
 else
     fail "admin/API key setup failed"; STATUS_OK=0
 fi
@@ -564,9 +566,11 @@ fi
 echo ""
 echo "======================================"
 if [[ $N8N_ON == 0 ]]; then echo "n8n (automation) is off. To turn it on: bin/aetulla enable n8n"; fi
-if [[ "$STATUS_OK" -eq 1 ]]; then
-    echo -e "${GREEN}✅ Setup complete.${NC} Open http://localhost:${OPEN_WEBUI_PORT:-3000}, sign in with the account in ~/.aetulla/owui-admin."
-else
+if [[ "$STATUS_OK" -ne 1 ]]; then
     echo -e "${RED}❌ Setup finished with errors — see above.${NC}"
     exit 1
+elif [[ $owui_rc -eq 3 ]]; then
+    warn "Setup finished, but the Open WebUI sign-in is not set up. Follow the message in step 5 above."
+else
+    echo -e "${GREEN}✅ Setup complete.${NC} Open http://localhost:${OPEN_WEBUI_PORT:-3000} and sign in with the account shown in step 5 above."
 fi

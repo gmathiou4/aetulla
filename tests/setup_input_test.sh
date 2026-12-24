@@ -317,6 +317,7 @@ check enter-shows-admin "$(shown 'username')" admin
 check enter-writes-shown-name "$(ids)" "admin openmemory_admin"
 check enter-writes-shown-tz "$(line TZ)" "$(shown Timezone)"
 check enter-reaches-up "$(reached_up)" 1
+check password-announced "$(grep -c 'choose a password for Open WebUI' "$T/setup.log")" 1
 
 fresh; AETULLA_ADMIN_EMAIL=Anna.S@example.org tty "" ""
 check email-default "$(shown 'username') $(line MEM0_USER_ID)" "annas annas"
@@ -371,6 +372,7 @@ check rerun-shows-stored "$(shown 'username')" anna
 check rerun-keeps "$(ids)" "anna my_memories"
 env_file MEM0_USER_ID=anna QDRANT_COLLECTION=my_memories; notty
 check notty-rerun-keeps "$(ids) $(reached_up)" "anna my_memories 1"
+check notty-no-password-notice "$(grep -c 'choose a password for Open WebUI' "$T/setup.log")" 0
 env_file MEM0_USER_ID=John.Smith QDRANT_COLLECTION=openmemory_John.Smith; tty "" ""
 check old-capitals-kept "$(ids)" "John.Smith openmemory_John.Smith"
 env_file MEM0_USER_ID=John.Smith QDRANT_COLLECTION=openmemory_John.Smith; tty John.Smith ""

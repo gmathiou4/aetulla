@@ -829,7 +829,7 @@ raise SystemExit(1 if bad else 0)'
 }
 
 # --- end-to-end chat probe: the same path a user takes (Open WebUI API -> filter -> Ollama) ----
-chat_key_file() { echo "${AETULLA_OWUI_KEY_FILE:-$AET_STATE/owui-api-key}"; }
+chat_key_file() { python3 -I "$AET_ROOT/lib/owui.py" key-file; }     # same lookup as bin/egress-check.sh
 # The probe must NEVER load (and so never evict) a model. It runs only while every model the request touches is
 # already resident: the chat model's base AND the embedder the memory filter calls on each chat.
 chat_model() { env_get "$AET_ROOT/.env" AETULLA_CHAT_MODEL qwen-25-memory; }
@@ -844,8 +844,9 @@ resident_models() { curl -fsS -m 10 "$(ollama_url)/api/ps" | python3 -I -c 'impo
 # rc 0 = the probe may run; rc 3 = skip (reason on stdout). Untagged names mean :latest, so a base id that lost its
 # tag is still probed (and fails) instead of being skipped.
 chat_precheck() {
-    [[ -s "$(chat_key_file)" ]] || { echo "no Open WebUI API key in $(chat_key_file) (see .env.example)"; return 3; }
-    local base loaded m
+    local base loaded m key_file
+    key_file=$(chat_key_file) || { echo "cannot determine the Open WebUI API key file"; return 3; }
+    [[ -s "$key_file" ]] || { echo "no Open WebUI API key in $key_file (run: bin/aetulla owui bootstrap)"; return 3; }
     base=$(chat_base_model) && [[ -n "$base" ]] || { echo "cannot read the base model of $(chat_model)"; return 3; }
     loaded=$(resident_models) || { echo "cannot list resident models"; return 3; }
     for m in "$base" "$(env_get "$AET_ROOT/.env" EMBED_MODEL nomic-embed-text)"; do

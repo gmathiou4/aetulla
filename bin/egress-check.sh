@@ -39,8 +39,7 @@ env_get() { # env_get KEY DEFAULT : value from .env (never printed except what t
     local v=""; [[ -f $ROOT/.env ]] && v=$(sed -n "s/^$1=//p" "$ROOT/.env" | tail -n1 | tr -d '"'"'" )
     printf '%s' "${v:-$2}"
 }
-STATE=${AETULLA_HOME:-$HOME/.aetulla}
-KEY_FILE=${AETULLA_OWUI_KEY_FILE:-$STATE/owui-api-key}
+KEY_FILE=$(python3 -I "$ROOT/lib/owui.py" key-file) || die "cannot determine the Open WebUI API key file"
 MODEL=$(env_get AETULLA_CHAT_MODEL qwen-25-memory)
 WEBUI_PORT=$(env_get OPEN_WEBUI_PORT 3000)
 N8N_PORT=$(env_get N8N_PORT 5678)
