@@ -380,15 +380,53 @@ echo "=== [5/6] Seeding OpenMemory user + Open WebUI model/function ==="
 # `docker compose up -d` returns. Wait for it to accept connections before
 # writing, or the seed write races a connection reset.
 echo "Waiting for mem0 to accept connections..."
+MEM0_READY=0
 for i in $(seq 1 30); do
-    if curl -sS --max-time 2 "http://localhost:${MEM0_PORT:-8765}/docs" >/dev/null 2>&1; then
+    if curl -f -sS --max-time 2 "http://localhost:${MEM0_PORT:-8765}/docs" >/dev/null 2>&1; then
+        MEM0_READY=1
         break
     fi
+    echo "Attempt $i/30: mem0 not ready yet" >&2
     sleep 2
 done
 
-# One inferred write as a smoke test. mem0 itself creates the user MEM0_USER_ID when it starts.
-SEED_TEXT="Setup smoke-test fact: this user's memory namespace is ${MEM0_USER_ID}."
+if [[ "$MEM0_READY" -eq 0 ]]; then
+    fail "mem0 readiness timeout after 30 attempts on port ${MEM0_PORT:-8765}"
+    exit 1
+fi
+ok "mem0 is ready on port ${MEM0_PORT:-8765}"
+
+# mem0_filter MARKER [SEARCH_QUERY]: page 1 of this user's memories. Prints "<total> yes|no" (is MARKER in an
+# item's content). Fails on an HTTP or connection error and on a malformed answer.
+mem0_filter() {
+    local payload response
+    payload=$(MEM0_USER_ID="$MEM0_USER_ID" QUERY="${2:-}" python3 -c '
+import json, os
+body = {"user_id": os.environ["MEM0_USER_ID"], "page": 1, "size": 5}
+if os.environ["QUERY"]:
+    body["search_query"] = os.environ["QUERY"]
+print(json.dumps(body))
+') || return 1
+    response=$(curl -f -sS --max-time 5 -X POST "http://localhost:${MEM0_PORT:-8765}/api/v1/memories/filter" \
+        -H "Content-Type: application/json" \
+        -d "$payload") || return 1
+    printf '%s' "$response" | python3 -I -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    items, total = data["items"], data["total"]
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+if "error" in data or not isinstance(items, list) or type(total) is not int or total < 0:
+    sys.exit(1)
+found = any(isinstance(i, dict) and isinstance(i.get("content"), str) and sys.argv[1] in i["content"] for i in items)
+print(total, "yes" if found else "no")
+' "$1"
+}
+
+# One inferred write as a smoke test, read back in step 6. mem0 itself creates the user MEM0_USER_ID when it starts.
+MARKER=$(python3 -c 'import secrets; print(secrets.token_hex(8))')
+SEED_TEXT="My favourite colour for my AetullaTest${MARKER} notebook is green."
 # JSON built via python3's json.dumps, not manual string interpolation —
 # a username containing '"', '\', or other JSON-significant characters
 # can't corrupt the request body.
@@ -396,13 +434,61 @@ SEED_PAYLOAD=$(MEM0_USER_ID="$MEM0_USER_ID" SEED_TEXT="$SEED_TEXT" python3 -c '
 import json, os
 print(json.dumps({"user_id": os.environ["MEM0_USER_ID"], "text": os.environ["SEED_TEXT"], "infer": True}))
 ')
-if curl -sS --max-time 90 -X POST "http://localhost:${MEM0_PORT:-8765}/api/v1/memories/" \
-    -H "Content-Type: application/json" \
-    -d "$SEED_PAYLOAD" > /tmp/seed_write.json 2>&1; then
-    ok "OpenMemory user seeded via inferred write"
-else
-    fail "OpenMemory seed write failed — see /tmp/seed_write.json"
+SEED_ACCEPTED=0
+if ! baseline=$(mem0_filter "$MARKER"); then
+    fail "OpenMemory memory check failed: no valid baseline from /api/v1/memories/filter, nothing was written"
     STATUS_OK=0
+else
+    baseline_total=${baseline%% *}
+    SEED_RESPONSE="$(mktemp "${TMPDIR:-/tmp}/aetulla-seed.XXXXXX")" || {
+        fail "OpenMemory seed write aborted: could not create a private response file"
+        exit 1
+    }
+    trap 'rm -f -- "$SEED_RESPONSE"' EXIT
+
+    seed_rc=0
+    curl -f -sS --max-time 90 -X POST "http://localhost:${MEM0_PORT:-8765}/api/v1/memories/" \
+        -H "Content-Type: application/json" \
+        -d "$SEED_PAYLOAD" > "$SEED_RESPONSE" || seed_rc=$?
+    if [[ "$seed_rc" -eq 0 ]]; then
+        verdict=$(python3 -I -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    print("malformed")
+    sys.exit()
+if data is None:
+    print("null")
+elif not isinstance(data, dict):
+    print("unexpected")
+elif "error" in data:
+    print("error")
+elif isinstance(data.get("id"), str) and data["id"] and isinstance(data.get("content"), str):
+    print("ok")
+elif isinstance(data.get("results"), list):
+    print("ok" if data["results"] else "empty")
+else:
+    print("unexpected")
+' < "$SEED_RESPONSE")
+        case "$verdict" in
+            ok) SEED_ACCEPTED=1 ;;
+            null) fail "OpenMemory seed write: no ADD returned, possibly empty extraction or deduplication" ;;
+            empty) fail "OpenMemory seed write: mem0 returned an empty results list, nothing was added" ;;
+            error) fail "OpenMemory seed write: mem0 returned an error object" ;;
+            malformed) fail "OpenMemory seed write: the response is not valid JSON" ;;
+            *) fail "OpenMemory seed write: unexpected response body" ;;
+        esac
+        [[ $SEED_ACCEPTED -eq 1 ]] || STATUS_OK=0
+    else
+        STATUS_OK=0
+        case "$seed_rc" in
+            22) fail "OpenMemory seed write rejected by mem0 (HTTP error)" ;;
+            28) fail "OpenMemory seed write timed out after 90 seconds" ;;
+            7)  fail "OpenMemory seed write failed: could not connect to mem0" ;;
+            *)  fail "OpenMemory seed write failed (curl exit $seed_rc)" ;;
+        esac
+    fi
 fi
 
 # Run the seed script inside the open-webui container itself rather than
@@ -446,7 +532,7 @@ fi
 echo ""
 echo "=== [6/6] Verifying 768-dim collection + end-to-end recall ==="
 COLLECTION="${QDRANT_COLLECTION:-openmemory_default}"
-DIMS=$(curl -s -K <(printf 'header = "api-key: %s"\n' "${QDRANT_READ_ONLY_API_KEY:-}") "http://localhost:${QDRANT_HTTP_PORT:-6333}/collections/${COLLECTION}" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['config']['params']['vectors']['size'])" 2>/dev/null || echo "ERR")
+DIMS=$(curl -f -s --max-time 10 -K <(printf 'header = "api-key: %s"\n' "${QDRANT_READ_ONLY_API_KEY:-}") "http://localhost:${QDRANT_HTTP_PORT:-6333}/collections/${COLLECTION}" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['config']['params']['vectors']['size'])" 2>/dev/null || echo "ERR")
 if [[ "$DIMS" == "${EMBED_DIMS:-768}" ]]; then
     ok "Qdrant collection '${COLLECTION}' at ${DIMS} dims"
 else
@@ -454,22 +540,25 @@ else
     STATUS_OK=0
 fi
 
-sleep 3  # let the inferred write from step 5 finish embedding
-# NOTE: GET /api/v1/memories/ (list_memories) has a known upstream serialization
-# bug (500 on every call — see README Troubleshooting). POST /filter builds
-# MemoryResponse objects manually and does not hit it.
-RECALL_PAYLOAD=$(MEM0_USER_ID="$MEM0_USER_ID" python3 -c '
-import json, os
-print(json.dumps({"user_id": os.environ["MEM0_USER_ID"], "page": 1, "size": 5}))
-')
-RECALL=$(curl -s -X POST "http://localhost:${MEM0_PORT:-8765}/api/v1/memories/filter" \
-    -H "Content-Type: application/json" \
-    -d "$RECALL_PAYLOAD" || echo "ERR")
-if echo "$RECALL" | grep -qF -- "${MEM0_USER_ID}"; then
-    ok "End-to-end recall check passed"
-else
-    fail "Recall check found no memories for ${MEM0_USER_ID}"
-    STATUS_OK=0
+# Proof that the write from step 5 landed: the count grew, or this run's marker is in a memory's text.
+# A rejected write is never checked: unrelated growth must not turn it into a pass.
+if (( SEED_ACCEPTED )); then
+    recall=""
+    for attempt in 1 2 3; do
+        (( attempt == 1 )) || sleep 2
+        page=$(mem0_filter "$MARKER") || continue
+        total=${page%% *}
+        if (( total > baseline_total )); then recall="memory count grew from $baseline_total to $total"; break; fi
+        if [[ $page == *" yes" ]]; then recall="the new memory was found"; break; fi
+        search=$(mem0_filter "$MARKER" "$MARKER") || continue
+        if [[ $search == *" yes" ]]; then recall="the new memory was found by search"; break; fi
+    done
+    if [[ -n $recall ]]; then
+        ok "End-to-end recall check passed ($recall)"
+    else
+        fail "End-to-end recall check failed: the new memory of ${MEM0_USER_ID} did not show up after 3 attempts"
+        STATUS_OK=0
+    fi
 fi
 
 echo ""

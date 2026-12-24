@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Y-131: what setup.sh is told ends up in .env, which is later `source`d. Runs the real setup.sh from a temp copy
 # against fake docker/ollama/curl, typing answers through a pseudo-terminal: nothing real is touched.
-# usage: /bin/bash tests/setup_input_test.sh
+# usage: /bin/bash tests/setup_input_test.sh [--memory-readiness|--memory-verification]
 set -u
 # Y-184: run with an empty environment, so nothing from the caller's shell (LLM_MODEL, ports, ...) leaks into the runs.
-if [[ -z ${Y184_CLEAN:-} ]]; then exec env -i Y184_CLEAN=1 PATH="$PATH" HOME="${HOME:-/}" /bin/bash "${BASH_SOURCE[0]}" "$@"; fi
+if [[ -z ${Y184_CLEAN:-} ]]; then exec env -i Y184_CLEAN=1 PATH="$PATH" HOME="${HOME:-/}" TMPDIR="${TMPDIR:-/tmp}" /bin/bash "${BASH_SOURCE[0]}" "$@"; fi
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 R=$T/repo; mkdir -p "$R" "$T/bin" "$T/home"
@@ -71,6 +71,245 @@ reached_up() { grep -c ' up -d --build ' "$FAKE_LOG"; }   # 1 = `source .env` pa
 shown() { sed -n "s/^.*$1 \[\([^]]*\)\]: .*$/\1/p" "$T/setup.log" | head -1; }
 pwned() { [[ -e "$R/PWNED" ]] && echo yes || echo no; }
 ids() { echo "$(line MEM0_USER_ID) $(line QDRANT_COLLECTION)"; }
+
+# --- Y-137: the mem0 wait and the memory check. The real setup.sh runs to its end against a fake mem0. ---
+MODE=${1:-}
+if [[ $MODE == --memory-readiness || $MODE == --memory-verification ]]; then
+cat > "$T/bin/docker" <<'STUB'
+#!/bin/sh
+case "$1" in
+    volume) exit 1 ;;
+    inspect) echo "running 0 healthy" ;;
+    exec) [ "$FAKE_SCENARIO" != webui-seed ] ;;
+    *) exit 0 ;;
+esac
+STUB
+cat > "$T/bin/curl" <<'PY'
+#!/usr/bin/env python3
+import json, os, re, sys
+
+args = sys.argv[1:]
+url = next((a for a in args if a.startswith("http")), "")
+scenario = os.environ["FAKE_SCENARIO"]
+state = os.environ["FAKE_STATE"]
+has_f = any(a.startswith("-") and not a.startswith("--") and "f" in a for a in args)
+
+
+def log(text):
+    with open(os.path.join(state, "log"), "a") as f:
+        f.write(text + "\n")
+
+
+def reply(body):
+    print(body if isinstance(body, str) else json.dumps(body))
+    sys.exit(0)
+
+
+def http_error():
+    if has_f:
+        sys.exit(22)
+    reply({"detail": "boom"})
+
+
+base = 3 if scenario.startswith("populated-") else 0
+kind = scenario.replace("populated-", "")
+marker_file = os.path.join(state, "marker")
+if url.endswith("/docs"):
+    log("docs " + url)
+    if kind == "docs-http":
+        http_error()
+    if kind == "docs-refused":
+        sys.exit(7)
+    if kind == "docs-late":
+        with open(os.path.join(state, "log")) as f:
+            probes = sum(1 for l in f if l.startswith("docs "))
+        if probes <= 2:
+            sys.exit(7)
+elif "/collections/" in url:
+    if "--max-time" not in args or args[args.index("--max-time") + 1] != "10":
+        sys.exit(2)
+    with open(args[args.index("-K") + 1]) as f:
+        log("qdrant-config " + f.read().strip())
+    log("qdrant " + url)
+    good = {"result": {"config": {"params": {"vectors": {"size": 768}}}}}
+    if kind == "qdrant-timeout":
+        sys.exit(28)
+    if kind == "qdrant-http":
+        # without -f the error body would be read as a good answer
+        if has_f:
+            sys.exit(22)
+        reply(good)
+    if kind == "qdrant-malformed":
+        reply("<html>")
+    if kind == "qdrant-dims":
+        good["result"]["config"]["params"]["vectors"]["size"] = 1536
+    reply(good)
+elif url.endswith("/api/v1/memories/filter"):
+    body = json.loads(args[args.index("-d") + 1])
+    log("filter " + json.dumps(body, sort_keys=True))
+    log("url " + url)
+    old = {"id": "old", "content": "This user's memory namespace is admin. AetullaTestdeadbeef"}
+    if not os.path.exists(marker_file):
+        if kind == "base-http":
+            http_error()
+        if kind == "base-conn":
+            sys.exit(7)
+        bad = {
+            "base-garbage": "<html>",
+            "base-null": "null",
+            "base-bool": {"items": [], "total": True},
+            "base-negative": {"items": [], "total": -1},
+            "base-noitems": {"total": 0},
+            "base-error": {"error": "x", "items": [], "total": 0},
+        }
+        if kind in bad:
+            reply(bad[kind])
+        reply({"items": [old] if base else [], "total": base})
+    if kind == "stopped":
+        sys.exit(7)
+    with open(marker_file) as f:
+        marker = f.read()
+    new = {"id": "new", "content": "The AetullaTest%s notebook is green." % marker}
+    vague = {"id": "new", "content": "Favourite colour is green."}
+    search = "search_query" in body
+    items, total = [old], base + 5 if search else base
+    if kind in ("growth", "webui-seed", "docs-late") or kind.startswith(("write-", "qdrant-")):
+        items, total = [vague], base + 1
+    elif kind == "fresh":
+        items = [new]
+    elif kind == "offpage" and body.get("search_query") == marker:
+        items = [new]
+    elif kind == "metadata":
+        items = [dict(vague, metadata_={"tag": marker}, metadata={"tag": marker})]
+    elif kind == "delayed" and not search:
+        with open(os.path.join(state, "reads"), "a+") as f:
+            f.write("x")
+            f.seek(0)
+            if len(f.read()) >= 3:
+                items, total = [vague], base + 1
+    reply({"items": items, "total": total})
+elif url.endswith("/api/v1/memories/"):
+    body = json.loads(args[args.index("-d") + 1])
+    log("post " + json.dumps(body, sort_keys=True))
+    log("url " + url)
+    found = re.search(r"AetullaTest([A-Za-z0-9]+) notebook", body["text"])
+    marker = found.group(1) if found else "NONE"
+    with open(marker_file, "w") as f:
+        f.write(marker)
+    with open(os.environ["FAKE_MARKERS"], "a") as f:
+        f.write(marker + "\n")
+    if kind == "write-http":
+        http_error()
+    if kind == "write-conn":
+        sys.exit(7)
+    if kind == "write-timeout":
+        sys.exit(28)
+    answers = {
+        "write-null": "null",
+        "write-empty": {"results": []},
+        "write-error": {"error": "x"},
+        "write-garbage": "oops",
+        "write-unexpected": {"status": "ok"},
+        "write-results": {"results": [{"id": "new", "event": "ADD"}]},
+    }
+    reply(answers.get(kind, {"id": "new", "content": "green"}))
+else:
+    log("unknown " + url)
+    sys.exit(2)
+PY
+printf '#!/bin/sh\necho "sleep $*" >> "$FAKE_STATE/log"\n' > "$T/bin/sleep"
+printf '#!/bin/sh\nexit 0\n' > "$R/bin/aetulla"
+chmod +x "$T/bin/"* "$R/bin/aetulla"
+mkdir -p "$T/tmp"
+export TMPDIR="$T/tmp" FAKE_STATE="$T/state" FAKE_MARKERS="$T/markers"
+mstate() { rm -rf "$FAKE_STATE"; mkdir -p "$FAKE_STATE"; export FAKE_SCENARIO=$1; }
+mrun() { fresh; mstate "$1"; notty; }
+count() { grep -c -- "$1" "$FAKE_STATE/log"; }
+said() { grep -cF -- "$1" "$T/setup.log"; }
+leftovers() { find "$TMPDIR" -name 'aetulla-seed.*' | wc -l | tr -d ' '; }
+
+if [[ $MODE == --memory-readiness ]]; then
+    for s in docs-http docs-refused; do
+        mrun "$s"
+        check "$s" "$RC $(count '^docs') $(count '^filter ') $(count '^post ') $(said 'mem0 readiness timeout')" "1 30 0 0 1"
+    done
+    # the last failed probe (docs-refused, just run) must not announce a retry
+    check last-attempt "$(said 'retrying') $(said 'Attempt 30/30: mem0 not ready yet')" "0 1"
+    mrun growth
+    check ready "$RC $(count '^docs') $(said 'mem0 is ready')" "0 1 1"
+    check no-unknown "$(count '^unknown')" 0
+    mrun docs-late
+    check docs-recovers "$RC $(count '^docs ') $(count '^post ') $(count '^sleep 2$')" "0 3 1 2"
+    env_file MEM0_USER_ID=admin QDRANT_COLLECTION=openmemory_admin MEM0_PORT=18765; mstate growth; notty
+    check custom-port "$RC $(count '^docs http://localhost:18765/docs$') $(count '^url http://localhost:18765/api/v1/memories/')" "0 1 3"
+    marker_line=MEMORY_READINESS_OK
+else
+    # scenario | exit code | writes | filter reads | message
+    while IFS='|' read -r s rc posts reads msg; do
+        mrun "$s"
+        check "$s" "$RC $(count '^post ') $(count '^filter ') $(said "$msg") $(leftovers)" "$rc $posts $reads 1 0"
+    done <<'TABLE'
+growth|0|1|2|memory count grew from 0 to 1
+populated-growth|0|1|2|memory count grew from 3 to 4
+fresh|0|1|2|the new memory was found
+populated-fresh|0|1|2|the new memory was found
+offpage|0|1|3|found by search
+populated-offpage|0|1|3|found by search
+delayed|0|1|6|memory count grew from 0 to 1
+write-results|0|1|2|memory count grew from 0 to 1
+stale|1|1|7|recall check failed
+populated-stale|1|1|7|recall check failed
+metadata|1|1|7|recall check failed
+write-null|1|1|1|no ADD returned, possibly empty extraction or deduplication
+write-empty|1|1|1|empty results list
+write-error|1|1|1|returned an error object
+write-garbage|1|1|1|not valid JSON
+write-unexpected|1|1|1|unexpected response body
+write-http|1|1|1|rejected by mem0 (HTTP error)
+write-conn|1|1|1|could not connect to mem0
+write-timeout|1|1|1|timed out after 90 seconds
+base-http|1|0|1|no valid baseline
+base-conn|1|0|1|no valid baseline
+base-garbage|1|0|1|no valid baseline
+base-null|1|0|1|no valid baseline
+base-bool|1|0|1|no valid baseline
+base-negative|1|0|1|no valid baseline
+base-noitems|1|0|1|no valid baseline
+base-error|1|0|1|no valid baseline
+stopped|1|1|4|recall check failed
+TABLE
+    # scenario | message of the failed check. The memory check passes, setup still fails.
+    while IFS='|' read -r s msg; do
+        mrun "$s"
+        check "$s" "$RC $(count '^post ') $(count '^filter ') $(said 'recall check passed') $(said "$msg") $(said 'Setup complete') $(leftovers)" "1 1 2 1 1 0 0"
+    done <<'TABLE'
+qdrant-timeout|dims mismatch (got 'ERR'
+qdrant-http|dims mismatch (got 'ERR'
+qdrant-malformed|dims mismatch (got 'ERR'
+qdrant-dims|dims mismatch (got '1536'
+webui-seed|Open WebUI seeding failed
+TABLE
+    mrun growth
+    check complete "$RC $(said 'Setup complete')" "0 1"
+    check qdrant-request "$(count '^qdrant http://localhost:6333/collections/openmemory_admin$') $(count "^qdrant-config header = \"api-key: $(line QDRANT_READ_ONLY_API_KEY)\"$")" "1 1"
+    mrun stale
+    check two-seconds-apart "$(count '^sleep 2$')" 2
+    check request-body "$(count '^filter {"page": 1, "size": 5, "user_id": "admin"}$') $(count '"infer": true')" "4 1"
+    env_file MEM0_USER_ID=John.Smith QDRANT_COLLECTION=openmemory_John.Smith; mstate fresh; notty
+    check old-spelling "$RC $(count '"user_id": "John.Smith"')" "0 3"
+    total=$(wc -l < "$FAKE_MARKERS" | tr -d ' ')
+    check distinct-markers "$(sort -u "$FAKE_MARKERS" | wc -l | tr -d ' ') $(grep -c NONE "$FAKE_MARKERS")" "$total 0"
+    # the README names every way the write or the recall can fail
+    for msg in 'HTTP error' 'error object' 'not valid JSON' 'unexpected response body' 'seed write failed' 'recall check failed'; do
+        check "readme $msg" "$(grep -cF -- '`'"$msg"'`' "$SRC/README.md")" 1
+    done
+    marker_line=MEMORY_VERIFICATION_OK
+fi
+echo "passed=$pass failed=$fail"
+[[ $fail -eq 0 ]] || exit 1
+echo "$marker_line"
+exit 0
+fi
 
 # --- first install ---
 fresh; tty "" ""

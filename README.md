@@ -54,8 +54,7 @@ and open source (Apache-2.0). Some programs it uses have their own terms: see
    ```
    With less than 16 GB of memory, type this as the last line instead:
    `LLM_MODEL=qwen2.5:3b-instruct ./setup.sh`
-   Also set Docker Desktop → Settings → Resources → Memory to about 3 GB. If
-   the only error at the end is the memory check, you can still use the app.
+   Also set Docker Desktop → Settings → Resources → Memory to about 3 GB.
    If a Mac offers to install "command line developer tools", accept, then run
    the lines again.
 4. It asks two questions. Press Enter to accept each suggested answer. (The
@@ -118,11 +117,27 @@ When it finishes, open <http://localhost:3000> and sign in with the account in
 LLM_MODEL=qwen2.5:3b-instruct ./setup.sh
 ```
 
-This model was tested on an 8GB M1 Mac (Docker Desktop VM at 3GB). The stack
-came up and an ordinary personal fact was stored, but the final recall check
-failed because the 3B model extracted no fact from the installer's test
-sentence. In that case `setup.sh` ends with "finished with errors" although
-the stack is running; step 3 below checks memory by hand.
+On an 8GB M1 Mac (Docker Desktop VM at 3GB), an earlier test of this model
+brought the stack up and stored an ordinary personal fact. A model can still
+extract nothing from a given sentence, so this is no guarantee.
+
+**The memory check.** It is the same for every chat model. `setup.sh` writes a
+personal-style test fact with a random marker for the configured memory user,
+and the fact stays in your memories. It then reads that user's memories through
+`POST /api/v1/memories/filter`, up to three times, 2 seconds apart. The check
+passes if the memory count grew, or if the marker of this run is in the text of
+a memory. Neither your username nor the exact wording has to appear.
+
+If the check fails, the message says where:
+
+- `no ADD returned` or `empty results list`: mem0 answered but added nothing,
+  for example because the model extracted no fact or the fact was a duplicate.
+- `readiness timeout`, `could not connect`, `timed out` or `no valid baseline`:
+  mem0 was not reachable, did not answer in time or gave an unusable answer.
+  Check `docker compose logs mem0`.
+- `HTTP error`, `error object`, `not valid JSON`, `unexpected response body`,
+  `seed write failed` or `recall check failed`: mem0 failed the write or the new
+  memory did not show up. Check `docker compose logs mem0`.
 
 **Re-running `setup.sh`** keeps your `N8N_ENCRYPTION_KEY`, memory username,
 profiles (`COMPOSE_PROFILES`) and instance settings (project name, ports, chat
@@ -633,7 +648,7 @@ curl -sS -X POST http://127.0.0.1:8765/api/v1/memories/filter \
   -d "{\"user_id\":\"$USER_ID\",\"page\":1,\"size\":20}"
 ```
 `setup.sh` uses this endpoint for its
-own recall check.
+own memory check (see **The memory check** under [Install](#install)).
 
 ## Third-party components
 
