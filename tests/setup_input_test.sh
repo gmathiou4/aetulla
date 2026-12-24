@@ -4,6 +4,7 @@
 # usage: /bin/bash tests/setup_input_test.sh [--memory-readiness|--memory-verification]
 set -u
 # Y-184: run with an empty environment, so nothing from the caller's shell (LLM_MODEL, ports, ...) leaks into the runs.
+# TMPDIR is kept: the fake programs below must be in a folder that may run them, which /tmp is not everywhere.
 if [[ -z ${Y184_CLEAN:-} ]]; then exec env -i Y184_CLEAN=1 PATH="$PATH" HOME="${HOME:-/}" TMPDIR="${TMPDIR:-/tmp}" /bin/bash "${BASH_SOURCE[0]}" "$@"; fi
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T=$(mktemp -d) || exit 1; trap 'rm -rf "$T"' EXIT
@@ -468,6 +469,53 @@ check odd-folder-name "$(reached_up) $(line COMPOSE_PROJECT_NAME)" "1 aetulla"
 env_file QDRANT_API_KEY=a; notty
 check odd-folder-rerun "$(reached_up)" 1
 rm -rf "$R"; R=$R0
+
+# --- Y-196: equal Qdrant keys are refused before anything is changed ---
+eq_env() { fresh; printf '%s\n' QDRANT_API_KEY=s3cret QDRANT_READ_ONLY_API_KEY=s3cret > "$R/.env"; }
+said() { echo "$(grep -c 'QDRANT_API_KEY and QDRANT_READ_ONLY_API_KEY' "$T/setup.log") $(grep -c s3cret "$T/setup.log")"; }
+eq_env; before=$(sum); notty
+check same-keys-file "$RC $(sum) $(reached_up) $(said) $(find "$R" -name '.env.bak*' | wc -l | tr -d ' ')" "1 $before 0 1 0 0"
+eq_env; before=$(sum); tty "" ""
+check same-keys-asks-nothing "$RC $(grep -c ENV-AT-PROMPT "$T/setup.log") $(sum)" "1 0 $before"
+fresh; QDRANT_API_KEY=s3cret QDRANT_READ_ONLY_API_KEY=s3cret notty
+check same-keys-environment "$RC $([[ -e "$R/.env" ]] && echo written || echo none) $(said)" "1 none 1 0"
+
+# every way .env can give the two containers the same key
+chk() { printf '%s\n' "$@" > "$R/.env"; RC=0; python3 -I "$R/lib/keys.py" --check "$R/.env" > "$T/setup.log" 2>&1 || RC=$?; }
+A=QDRANT_API_KEY; B=QDRANT_READ_ONLY_API_KEY
+fresh
+chk "$A=x" "$B=y" "$A=s3cret" "$B=s3cret"; check same-keys-last-lines "$RC $(said)" "1 1 0"
+chk "$A=s3cret" "$B=s3cret" "$A=x" "$B=y"; check same-keys-first-lines "$RC $(said)" "1 1 0"
+chk "$A=s3cret # full" "$B=s3cret # read"; check same-keys-comments "$RC $(said)" "1 1 0"
+chk "$A='s3cret'" "$B=\"s3cret\""; check same-keys-quoted "$RC $(said)" "1 1 0"
+QDRANT_API_KEY=s3cret chk "$B=s3cret"; check same-keys-env-and-file "$RC $(said)" "1 1 0"
+QDRANT_API_KEY=other chk "$A=s3cret" "$B=s3cret"; check env-overrides-file "$RC $(said)" "0 0 0"
+chk "$A=s3cret" "$B="; check one-key-empty "$RC $(said)" "0 0 0"
+
+# single-quoted values: the scripts read them without the quotes, and '' counts as empty
+eval "$(sed -n '/^env_get()/,/^}/p' "$R/lib/aetulla.sh")"
+printf '%s\n' "$A='abc'" > "$R/.env"
+check env-get-single-quotes "$(env_get "$R/.env" "$A")" abc
+printf '%s\n' "$A=''" "$B=b" > "$R/.env"
+python3 -I "$R/lib/keys.py" "$R/.env" > "$T/setup.log" 2>&1
+check empty-single-quotes-filled "$(env_get "$R/.env" "$A" | wc -c | tr -d ' ')" 65
+
+aet() { : > "$FAKE_LOG"; RC=0; /bin/bash "$R/bin/aetulla" "$@" </dev/null > "$T/setup.log" 2>&1 || RC=$?; }
+for c in "up" "up --recreate mem0" "update" "update --channel locked"; do
+    eq_env; before=$(sum); aet $c
+    check "same-keys $c" "$RC $(sum) $(grep -c '^docker compose' "$FAKE_LOG") $(said)" "1 $before 0 1 0"
+done
+env_file; aet up
+check different-keys-up "$(grep -c ' up -d ' "$FAKE_LOG")" 1
+env_file; aet update --channel locked
+check different-keys-update "$(grep -c 'channel: locked' "$T/setup.log")" 1
+
+# --- the backup that setup names is the one it writes (the fake clock moves on every call) ---
+mkdir -p "$T/datebin"
+printf '%s\n' '#!/bin/sh' 'n=$(cat "$0.n" 2>/dev/null || echo 100); n=$((n + 1)); echo "$n" > "$0.n"; echo "$n"' > "$T/datebin/date"; chmod +x "$T/datebin/date"
+env_file MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna; PATH="$T/datebin:$PATH" notty
+named=$(grep -o '\.env\.bak\.[0-9]*' "$T/setup.log" | head -1)
+check backup-name-is-real "$([[ -n $named && -f $R/$named ]] && echo yes || echo no)" yes
 
 echo "passed=$pass failed=$fail"
 [[ $fail -eq 0 ]]

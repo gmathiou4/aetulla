@@ -17,6 +17,7 @@ env_get() { # env_get FILE KEY [DEFAULT]
     local v
     v=$(grep -m1 -E "^$2=" "$1" 2>/dev/null | cut -d= -f2-)
     v="${v%\"}"; v="${v#\"}"
+    v=${v%\'}; v=${v#\'}
     echo "${v:-${3:-}}"
 }
 
@@ -1104,6 +1105,7 @@ cmd_up() {
         *) die "usage: aetulla up [--recreate SERVICE...]" ;;
     esac
     preflight_light
+    python3 -I "$AET_ROOT/lib/keys.py" --check "$AET_ROOT/.env" || exit 1
     use_effective_lock
     hw_check
     ctr_check
@@ -1239,6 +1241,7 @@ cmd_update() {
     use_effective_lock     # --dry-run and the pins path must compare against what is installed, not compose defaults
     if (( AET_DRYRUN )); then update_dry_run; return; fi
     preflight_light
+    python3 -I "$AET_ROOT/lib/keys.py" --check "$AET_ROOT/.env" || exit 1
     n8n_reconcile
     capture_filter_state
     local_auth_prepare

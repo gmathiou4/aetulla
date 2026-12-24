@@ -688,7 +688,8 @@ address too. What stops it:
 - **Qdrant** asks for an API key on every data request, and sends no CORS headers. `setup.sh` (and `bin/aetulla up`
   on an older install) writes two keys to `.env`: `QDRANT_API_KEY` (mem0, backup, restore) and
   `QDRANT_READ_ONLY_API_KEY` (memory recall, checks). The Qdrant dashboard asks for one of them. Your own tools and
-  n8n workflows that call Qdrant need the `api-key` header.
+  n8n workflows that call Qdrant need the `api-key` header. The two keys must differ: `setup.sh`, `bin/aetulla up`
+  and `bin/aetulla update` stop if they are equal.
 - **mem0** sends no CORS headers and refuses a request whose `Host` is not a local name, or that carries an `Origin`
   other than its own. To call it by another name, add it to `MEM0_ALLOWED_HOSTS` in `.env`.
 

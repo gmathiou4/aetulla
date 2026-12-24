@@ -173,6 +173,7 @@ if [[ -n "$stored_id" ]] && ! safe_stored_name "$stored_id"; then BAD_ID=1; fi
 if [[ -n "$stored_collection" ]] && ! safe_stored_name "$stored_collection"; then BAD_COLLECTION=1; fi
 
 check_settings early     # a bad value is refused before any question is asked
+python3 -I lib/keys.py --check .env || exit 1
 
 # The default shown in [brackets] is exactly what Enter writes.
 if [[ $BAD_ID == 1 ]]; then DEFAULT_ID=$derived_id
@@ -277,8 +278,9 @@ N8N_KEY=$(prev N8N_ENCRYPTION_KEY)
 # .env and its copies hold that key and other secrets: owner-only, set BEFORE anything is written to them.
 if [[ -f .env ]]; then
     chmod 600 .env
-    warn ".env already exists, backing up to .env.bak.$(date +%s)"
-    cp .env ".env.bak.$(date +%s)"          # a new copy takes the source's mode
+    bak=".env.bak.$(date +%s)"
+    warn ".env already exists, backing up to $bak"
+    cp .env "$bak"          # a new copy takes the source's mode
 fi
 chmod 600 .env.bak.* 2>/dev/null || true    # copies left by earlier runs
 touch .env && chmod 600 .env
