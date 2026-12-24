@@ -54,30 +54,37 @@ and open source (Apache-2.0). Some programs it uses have their own terms: see
    ```
    With less than 16 GB of memory, type this as the last line instead:
    `LLM_MODEL=qwen2.5:3b-instruct ./setup.sh`
-   Also set Docker Desktop → Settings → Resources → Memory to about 3 GB. If
-   the only error at the end is the memory check, you can still use the app.
+   Also set Docker Desktop → Settings → Resources → Memory to about 3 GB.
    If a Mac offers to install "command line developer tools", accept, then run
    the lines again.
-4. It asks two questions. Press Enter to accept each suggested answer. (The
-   first is a short name for your memories: lowercase letters, digits, `_` or
-   `-`, no spaces. The second is your timezone: type yours if the suggestion is
-   wrong.)
-5. Wait. The first time often takes 30 minutes or more, depending on your
+4. It asks for a short name for your memories (lowercase letters, digits, `_`
+   or `-`, no spaces). Press Enter to accept the suggestion.
+5. It asks for your timezone. Press Enter, or type yours if the suggestion is
+   wrong.
+6. Wait. The first time often takes 30 minutes or more, depending on your
    internet speed. While it waits for Open WebUI, the script prints a line
    about every 30 seconds. If it gives up after 45 minutes, wait until
    `docker ps` shows Open WebUI as healthy and run `./setup.sh` again.
+   Do not create an account in the browser while setup is running.
+7. Setup then shows your sign-in email and asks you to choose a password. Type
+   it, press Enter, then type it again. Nothing appears while you type: that is
+   normal. The email looks like `admin@aetulla-….local`. It is only your
+   sign-in name on this computer: it needs no inbox, and no mail is sent to it.
+   If you stop here by mistake, run `./setup.sh` again.
 
 **Start using it**
 
-1. Open <http://localhost:3000> in your browser.
-2. To see your sign-in email (first line) and password (second line), run:
-   ```bash
-   cat ~/.aetulla/owui-admin
-   ```
-3. The model **Aetulla (Memory)** is already selected. Type and start chatting.
+1. When setup ends, look above for **Open WebUI sign-in**. It shows the
+   address and the email.
+2. Open that address in your browser (normally <http://localhost:3000>).
+3. Enter that email and the password you chose. If your browser offers saved
+   sign-ins, pick only the one with exactly this email. If none matches, type
+   both yourself.
+4. The model **Aetulla (Memory)** is already selected. Type and start chatting.
 
-Today setup takes a few terminal commands; a one-click installer is planned. If
-something goes wrong, see the technical [Install](#install) and
+If setup says the sign-in is not set up, follow the message it printed. For a
+forgotten password, see [Sign-in and credentials](#sign-in-and-credentials). If
+something else goes wrong, see the technical [Install](#install) and
 [Troubleshooting](#troubleshooting) sections.
 
 ## Prerequisites
@@ -100,7 +107,8 @@ cd aetulla
 ./setup.sh
 ```
 
-`setup.sh` asks two questions (memory username, timezone) and then does the
+`setup.sh` asks for a memory username and a timezone, later for a password for
+a new Open WebUI account, and does the
 rest: detects the Ollama URL, writes `.env` with a fresh `N8N_ENCRYPTION_KEY`,
 pulls the models (`qwen3:8b` and `nomic-embed-text`), builds and starts the
 stack, creates the Open WebUI admin account, applies the settings in
@@ -109,8 +117,9 @@ stack, creates the Open WebUI admin account, applies the settings in
 minutes for Open WebUI's first start; change that with
 `AETULLA_SETUP_WAIT_SECONDS`.
 
-When it finishes, open <http://localhost:3000> and sign in with the account in
-`~/.aetulla/owui-admin` (line 1 email, line 2 password).
+When it finishes, open the address shown under **Open WebUI sign-in** and sign
+in with the email shown there (see
+[Sign-in and credentials](#sign-in-and-credentials)).
 
 **Smaller chat model.** Set `LLM_MODEL` for the run:
 
@@ -118,22 +127,84 @@ When it finishes, open <http://localhost:3000> and sign in with the account in
 LLM_MODEL=qwen2.5:3b-instruct ./setup.sh
 ```
 
-This model was tested on an 8GB M1 Mac (Docker Desktop VM at 3GB). The stack
-came up and an ordinary personal fact was stored, but the final recall check
-failed because the 3B model extracted no fact from the installer's test
-sentence. In that case `setup.sh` ends with "finished with errors" although
-the stack is running; step 3 below checks memory by hand.
+On an 8GB M1 Mac (Docker Desktop VM at 3GB), an earlier test of this model
+brought the stack up and stored an ordinary personal fact. A model can still
+extract nothing from a given sentence, so this is no guarantee.
 
-**Re-running `setup.sh`** keeps your `N8N_ENCRYPTION_KEY`, memory username,
+**The memory check.** It is the same for every chat model. `setup.sh` writes a
+personal-style test fact with a random marker for the configured memory user,
+and the fact stays in your memories. It then reads that user's memories through
+`POST /api/v1/memories/filter`, up to three times, 2 seconds apart. The check
+passes if the memory count grew, or if the marker of this run is in the text of
+a memory. Neither your username nor the exact wording has to appear.
+
+If the check fails, the message says where:
+
+- `no ADD returned` or `empty results list`: mem0 answered but added nothing,
+  for example because the model extracted no fact or the fact was a duplicate.
+- `readiness timeout`, `could not connect`, `timed out` or `no valid baseline`:
+  mem0 was not reachable, did not answer in time or gave an unusable answer.
+  Check `docker compose logs mem0`.
+- `HTTP error`, `error object`, `not valid JSON`, `unexpected response body`,
+  `seed write failed` or `recall check failed`: mem0 failed the write or the new
+  memory did not show up. Check `docker compose logs mem0`.
+
+**Re-running `setup.sh`** keeps your Open WebUI account and password, your
+`N8N_ENCRYPTION_KEY`, memory username,
 profiles (`COMPOSE_PROFILES`) and instance settings (project name, ports, chat
 model). If it finds n8n data from an earlier install, n8n stays enabled. It asks
 for the timezone again, detects the Ollama URL again, and rewrites the rest of `.env` from the
 template, so **other edits you made there are lost**. The old file is kept as
 `.env.bak.<timestamp>`. If `.env` itself is missing, a new key is generated and
-n8n cannot use its existing data: restore `.env` first. To just start an
-installed stack, use `bin/aetulla up` and skip `setup.sh`. After
-`bin/aetulla update`, don't re-run setup.sh: it starts the versions pinned in
-this repo, which can be older than your updated data. Use `bin/aetulla up`.
+n8n cannot use its existing data: restore `.env` first. A Mem0 filter you edited
+in Open WebUI, its other settings and its on/off switch stay as they are. If
+mem0 does not start in time, setup still creates your account, skips the memory
+check and ends with an error: run it again. To just start an installed stack,
+use `bin/aetulla up` and skip `setup.sh`. After `bin/aetulla update`, don't
+re-run setup.sh: it starts the versions pinned in this repo, which can be older
+than your updated data. Use `bin/aetulla up`.
+
+## Sign-in and credentials
+
+**Where they are stored.** In `~/.aetulla/instances/<project>/`, where
+`<project>` is the Compose project name (`COMPOSE_PROJECT_NAME`, or else the
+folder name):
+
+| File | Content |
+|---|---|
+| `owui-admin` | line 1 email, line 2 password |
+| `owui-api-key` | the API key the chat and egress checks use |
+| `owui-admin.pending` | only while a sign-up is not confirmed; `bin/aetulla owui bootstrap` settles it |
+| `owui-legacy` | only on an older install that uses the shared files (below) |
+
+**The password is stored as plain text**, in a file only your user account can
+read (mode 600). `setup.sh` and `bin/aetulla owui apply` sign in with it to set
+up Open WebUI, so do not reuse a password from another service. If you forget
+it, open `owui-admin` in a text editor and read line 2. If you change the
+password in Open WebUI, change line 2 too, or those commands cannot sign in.
+
+**The email.** A new account gets a random `admin@aetulla-….local` address, so
+two installs do not share one. To choose your own for a new account, run
+`AETULLA_ADMIN_EMAIL=you@example.local ./setup.sh`.
+
+**Without a terminal** (an unattended run), the password is random. It is line 2
+of `owui-admin`.
+
+**Older installs** have `owui-admin` and `owui-api-key` directly in
+`~/.aetulla/`. `bin/aetulla owui bootstrap` uses them only after it has signed
+in to this Open WebUI with them, and does not change them. `bin/aetulla status`
+and `update` do the same check before they use the key. A new install does not
+use them.
+
+**Overrides**, set in the environment (not in `.env`) every time you run
+`setup.sh` or `bin/aetulla`:
+
+- `AETULLA_HOME` set to another folder than `~/.aetulla`: the files are
+  directly in that folder.
+- `AETULLA_OWUI_KEY_FILE`: another path for the API key file.
+
+**To start over** for one install, see **Remove everything** under
+[Stop, start, uninstall](#stop-start-uninstall).
 
 ## n8n (optional)
 
@@ -153,6 +224,14 @@ in its Docker volume. An install that already has n8n data keeps n8n enabled
 after an update (`bin/aetulla up`). While n8n is disabled, `update`,
 `backup all` and `rollback` leave its data alone; `bin/aetulla backup n8n`
 still copies it.
+
+## Page extractor (optional)
+
+The page extractor is off by default. To turn it on, set
+`COMPOSE_PROFILES=playwright` in `.env` (comma-separated with other profiles)
+and run `bin/aetulla up`. The first start needs internet to build the images.
+To switch it off, remove `playwright` from that setting and run
+`bin/aetulla up` again. Open WebUI is not connected to it.
 
 ## Port map
 
@@ -176,6 +255,55 @@ or of `mem0_store`, before exposing either anywhere (see
 The LiteLLM aliases in `litellm/config.yaml` point at models `setup.sh` does
 not install. Edit that file before you set `LITELLM_MASTER_KEY`.
 
+## Connecting your own tools
+
+Scripts, Hermes and n8n need an API key to call Qdrant. Get it with
+`bin/aetulla credentials`; your tools never need to read `.env`.
+
+```bash
+bin/aetulla credentials
+```
+
+This prints the read-only key (same as `bin/aetulla credentials qdrant-ro`).
+Use `bin/aetulla credentials qdrant`, which prints the full-access key, only for
+tools that must write or delete.
+The key is sent in the `api-key` header. The read-only key can read every
+collection: there is no per-user isolation. Run these in the `aetulla` folder.
+
+List the collections with curl (the key stays out of curl's arguments):
+
+```bash
+KEY=$(bin/aetulla credentials qdrant-ro) \
+  && curl -fsS -K <(printf 'header = "api-key: %s"\n' "$KEY") "http://127.0.0.1:6333/collections"
+```
+
+To give a script the key as `QDRANT_READ_ONLY_API_KEY` (bash or zsh), use a
+subshell so it does not stay in your terminal. Replace `./my-tool.sh`:
+
+```bash
+(
+  stmt=$(bin/aetulla credentials qdrant-ro --export) || exit 1
+  eval "$stmt"
+  ./my-tool.sh
+)
+```
+
+- **Hermes and other tools:** put the printed value in the tool's own secret
+  setting. Do not write it into source files, and fetch it again if it changes.
+- **n8n (inside this stack):** use the URL `http://mem0_store:6333` (always `6333`
+  here). Store the key in an n8n credential, not in the workflow: the Qdrant
+  node's own credential, or Header Auth with the name `api-key` for the HTTP
+  Request node.
+- **Other ports (tools on this computer):** if you set `QDRANT_HTTP_PORT` in `.env`,
+  use that number instead of `6333`.
+- **Memory API:** the Qdrant key gives raw access to the stored vectors. To work
+  with memories, a tool can use the mem0 REST API on `http://127.0.0.1:8765` (or
+  your `MEM0_PORT`) instead. It has no authentication, so it needs no key and
+  any caller can also write and delete. `bin/aetulla credentials mem0` exits with
+  an error. Aetulla does not support connecting over MCP.
+- **Keep the key private:** do not use these commands with shell tracing
+  (`set -x`) on, and do not export the key from your shell profile.
+
 ## First-run checklist
 
 `setup.sh` already seeds the memory user, the Mem0 filter and the chat model.
@@ -186,7 +314,7 @@ These steps confirm it.
    docker compose ps
    bin/aetulla status
    ```
-   Expect 6 services (7 with n8n enabled, one more with the LiteLLM gateway), with `open-webui` and `mem0` showing `(healthy)`.
+   Expect 4 services (one more with n8n, one more with the LiteLLM gateway, two more with the page extractor), with `open-webui` and `mem0` showing `(healthy)`.
    `status` also runs the health checks and the chat probe (see
    [Updating](#updating)).
 
@@ -196,8 +324,8 @@ These steps confirm it.
    ```bash
    COL=$(grep -m1 '^QDRANT_COLLECTION=' .env | cut -d= -f2)
    COL=${COL:-openmemory_default}
-   KEY=$(grep -m1 '^QDRANT_READ_ONLY_API_KEY=' .env | cut -d= -f2)
-   curl -s -K <(printf 'header = "api-key: %s"\n' "$KEY") "http://127.0.0.1:6333/collections/$COL" | python3 -m json.tool | grep -A2 '"vectors"'
+   KEY=$(bin/aetulla credentials qdrant-ro) \
+     && curl -s -K <(printf 'header = "api-key: %s"\n' "$KEY") "http://127.0.0.1:6333/collections/$COL" | python3 -m json.tool | grep -A2 '"vectors"'
    ```
    Expect `"size": 768` (or whatever `EMBED_DIMS` you set). If it shows the
    wrong size, your embedder model changed after the collection already
@@ -208,7 +336,8 @@ These steps confirm it.
    from that backup, see [Restoring a manual backup](#restoring-a-manual-backup):
    ```bash
    bin/aetulla backup all \
-     && curl -fsS -K <(printf 'header = "api-key: %s"\n' "$(grep -m1 '^QDRANT_API_KEY=' .env | cut -d= -f2)") \
+     && KEY=$(bin/aetulla credentials qdrant) \
+     && curl -fsS -K <(printf 'header = "api-key: %s"\n' "$KEY") \
           -X DELETE "http://127.0.0.1:6333/collections/$COL" \
      && docker compose restart mem0
    ```
@@ -237,6 +366,10 @@ These steps confirm it.
 
 ## Updating
 
+External tools that call Qdrant need an `api-key` header. Run
+`bin/aetulla credentials qdrant-ro` for read-only access. See
+[Connecting your own tools](#connecting-your-own-tools).
+
 ```bash
 bin/aetulla update --dry-run            # show current -> target, change nothing
 bin/aetulla update                      # newest upstream versions (channel: latest)
@@ -259,12 +392,14 @@ models except the embedding model (skip that with `--no-models`). An update:
    secrets and memories, so treat that folder as private.
 2. **Applies** the new versions. `latest` goes one component at a time, with
    Qdrant last.
-3. **Checks health**: every service, the Playwright version match, the Mem0
-   filter and a vector search.
+3. **Checks health**: every service that is on, the Mem0 filter and a vector
+   search; the Playwright version match is checked only with the page extractor on.
 4. **Rolls back automatically** if a health check fails: `latest` restores the
    failed component, `locked` restores the whole stack. If only n8n fails under
    `locked`, it is restarted on an empty volume and the old data is kept in a
    separate Docker volume.
+
+After an update from v0.0.1, run `bin/aetulla up` once to remove the two old page extractor containers.
 
 `bin/aetulla rollback` restores the newest update backup by hand, including
 its data: anything written since that backup is lost. It first checks the backup
@@ -275,10 +410,20 @@ the replaced Qdrant data is kept in the backup folder. `docker image prune -a`
 deletes the images kept for rollback, and rollback then refuses to run. The Ollama program itself
 is left alone unless you pass `--with-ollama` (Linux with systemd only).
 
+**Mem0 filter.** `up` and `update` install a newer Mem0 filter from your
+checkout. Its settings and on/off state are kept, and Open WebUI is backed up
+first. A filter you edited is left as it is, with a warning. One exception: a
+filter older than 1.4.1 that sends no Qdrant key cannot be checked for edits, so
+it is replaced, and your copy is in that backup. If you update from a release
+with Mem0 filter 1.4.2 or older on the locked channel, run `bin/aetulla up` once
+afterwards to install the new filter.
+
 **Chat probe.** `status` and `update` finish by sending one short message
 through Open WebUI, the same path a user takes. It is too short to be stored as
 a memory. The probe never loads a model: if the chat or embedding model is not
-already in memory, or `~/.aetulla/owui-api-key` is missing, it prints
+already in memory, or the API key file
+(`~/.aetulla/instances/<project>/owui-api-key`, see
+[Sign-in and credentials](#sign-in-and-credentials)) is missing, it prints
 `SKIPPED, NOT VERIFIED` instead of passing.
 
 ### Other commands
@@ -288,9 +433,10 @@ already in memory, or `~/.aetulla/owui-api-key` is missing, it prints
 | `bin/aetulla up` | starts the core services by name, on the installed versions |
 | `bin/aetulla enable n8n` / `disable n8n` | turns the [optional n8n](#n8n-optional) on or off; its data is kept |
 | `bin/aetulla backup all` | backs up and verifies everything (or one of `webui`, `mem0`, `qdrant`, `n8n`). `rollback` cannot use these folders: [restore them by hand](#restoring-a-manual-backup) |
-| `bin/aetulla owui bootstrap` | creates the first Open WebUI admin and a restricted API key; never overwrites existing files. `setup.sh` runs it |
+| `bin/aetulla owui bootstrap` | creates the first Open WebUI admin and a restricted API key; never overwrites existing sign-in or key files. `setup.sh` runs it |
 | `bin/aetulla owui apply --dry-run` | shows how Open WebUI differs from `config/openwebui/*.json` |
 | `bin/aetulla owui apply` | backs up Open WebUI, then applies those settings, the filter code and the model list |
+| `bin/aetulla credentials [qdrant\|qdrant-ro\|mem0] [--export]` | prints a Qdrant API key (default: read-only); see [Connecting your own tools](#connecting-your-own-tools) |
 
 Use `bin/aetulla up` rather than a bare `docker compose up`: the bare command
 also starts `litellm`, which cannot run without `LITELLM_MASTER_KEY`.
@@ -334,7 +480,7 @@ Memory vectors (the `qdrant` folder). Each collection in the backup replaces the
 current one. Change `6333` if you set `QDRANT_HTTP_PORT`:
 
 ```bash
-KEY=$(grep -m1 '^QDRANT_API_KEY=' .env | cut -d= -f2)
+KEY=$(bin/aetulla credentials qdrant) &&
 for f in "$B"/qdrant/*.snapshot; do
   c=$(basename "$f" .snapshot)
   curl -fsS -K <(printf 'header = "api-key: %s"\n' "$KEY") -X POST -F "snapshot=@$f" \
@@ -400,12 +546,22 @@ docker compose --profile '*' down -v
 ```
 
 This removes the containers, the network and the volumes. Add `--rmi all` to
-delete the images too. Then delete the two sign-in files. If they stay, a
-reinstall finds them, believes the admin exists, and creates none:
+delete the images too. Then delete the sign-in files of this install only. If
+they stay, a reinstall finds them, believes the admin exists, and creates none.
+Run this in the same folder:
 
 ```bash
-rm -f "${AETULLA_HOME:-$HOME/.aetulla}/owui-admin" "${AETULLA_HOME:-$HOME/.aetulla}/owui-api-key"
+P=${COMPOSE_PROJECT_NAME:-$(grep -m1 '^COMPOSE_PROJECT_NAME=' .env | cut -d= -f2 | tr -d "\"'")}
+[ -n "$P" ] || P=$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')
+P=${P:-aetulla}
+H=${AETULLA_HOME:-$HOME/.aetulla}; H=${H%/}
+if [ "$H" != "$HOME/.aetulla" ]; then D=$H; else D=$H/instances/$P; fi
+rm -f "$D/owui-admin" "$D/owui-admin.pending" "$D/owui-api-key" "$D/owui-legacy"
 ```
+
+If you set `AETULLA_OWUI_KEY_FILE`, delete that file too. Leave the shared
+`owui-admin` and `owui-api-key` of an older install in `~/.aetulla/`: another
+install may use them.
 
 `--rmi all` does not remove the copies of your images that every update/rollback backup
 keeps for `rollback` (tags starting with `aetulla-backup-`). To delete them too, run this in
@@ -534,13 +690,16 @@ Already off inside the Open WebUI image, so not repeated: `SCARF_NO_ANALYTICS`, 
 
 ### Local API security
 
+To give your own tools a key, see [Connecting your own tools](#connecting-your-own-tools).
+
 `mem0` and Qdrant listen on `127.0.0.1` only, but a web page you visit runs in your browser and can reach that
 address too. What stops it:
 
 - **Qdrant** asks for an API key on every data request, and sends no CORS headers. `setup.sh` (and `bin/aetulla up`
   on an older install) writes two keys to `.env`: `QDRANT_API_KEY` (mem0, backup, restore) and
   `QDRANT_READ_ONLY_API_KEY` (memory recall, checks). The Qdrant dashboard asks for one of them. Your own tools and
-  n8n workflows that call Qdrant need the `api-key` header.
+  n8n workflows that call Qdrant need the `api-key` header. The two keys must differ: `setup.sh`, `bin/aetulla up`
+  and `bin/aetulla update` stop if they are equal.
 - **mem0** sends no CORS headers and refuses a request whose `Host` is not a local name, or that carries an `Origin`
   other than its own. To call it by another name, add it to `MEM0_ALLOWED_HOSTS` in `.env`.
 
@@ -562,6 +721,8 @@ drives chats (one that writes a memory, then a recall question) and a headless b
 page and browser load when n8n is enabled), then prints every DNS name and outbound connection made by a container, classified as telemetry / update-check / model-download / infra / other. Traffic that comes from Docker Desktop itself is listed separately and does not count.
 Exit code 0 means zero telemetry, zero update checks and nothing unexplained; 1 means findings; 2 means the check could not run.
 It deletes the test memory it creates. It runs with the bash 3.2 that ships with macOS.
+
+The check starts the page extractor temporarily if it is off; the first time may need internet.
 
 ## Troubleshooting
 
@@ -588,7 +749,8 @@ docker compose exec open-webui getent hosts host.docker.internal
 docker compose exec open-webui python3 -c "import urllib.request; print(urllib.request.urlopen('http://mem0:8765/api/v1/config/mem0/llm', timeout=5).read())"
 ```
 
-**Web search / page extraction returns `428 Precondition Required`.** The
+**Web search / page extraction returns `428 Precondition Required`.** This
+applies only with the page extractor on. The
 `playwright` container's version must exactly match the version
 bundled inside Open WebUI (currently `1.60.0`). Never bump one
 without checking the other; `bin/aetulla update` checks this for you.
@@ -633,7 +795,33 @@ curl -sS -X POST http://127.0.0.1:8765/api/v1/memories/filter \
   -d "{\"user_id\":\"$USER_ID\",\"page\":1,\"size\":20}"
 ```
 `setup.sh` uses this endpoint for its
-own recall check.
+own memory check (see **The memory check** under [Install](#install)).
+
+## Release acceptance walkthrough
+
+Do this by hand before a release, on Linux, WSL2 and macOS. The automated tests
+use a fake Open WebUI and do not replace it. Use someone who was not involved in
+the change, and only the beginner section above. Record each platform as passed,
+failed or not tested.
+
+1. **First install.** On a machine without an earlier Aetulla, follow the
+   beginner section. The browser sign-in must succeed on the first submission.
+   Save the password in the browser.
+2. **Second install.** Clone the same release into another folder and run:
+   ```bash
+   COMPOSE_PROJECT_NAME=second OPEN_WEBUI_PORT=3001 N8N_PORT=5679 MEM0_PORT=8766 \
+     QDRANT_HTTP_PORT=6433 QDRANT_GRPC_PORT=6434 ./setup.sh
+   ```
+   Both installs use the versions pinned in the release. In the **same browser
+   profile**, sign in to the second one. It must succeed on the first
+   submission, with an email that differs from the first. Then sign out of the
+   first install and sign in again.
+3. **Reruns.** Run `./setup.sh` again in both folders. It must not ask for a
+   password. Sign-in email, password, memory username, ports, chats and
+   memories must be the same as before.
+4. **Offline.** Disconnect the network. In both installs, sign out, sign in,
+   chat with **Aetulla (Memory)**, and run `bin/aetulla owui bootstrap` in each
+   folder. All must work.
 
 ## Third-party components
 

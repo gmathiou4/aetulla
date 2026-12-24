@@ -14,11 +14,13 @@ Contract: matches Open WebUI's ExternalWebLoader expectations.
 import asyncio
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
 import trafilatura
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from playwright.async_api import async_playwright, Browser
 from pydantic import BaseModel, Field
 
@@ -50,23 +52,45 @@ class Document(BaseModel):
     metadata: dict
 
 # ---------------------------------------------------------------------------
-# Playwright lifecycle — connect once at startup, reuse
+# Playwright lifecycle — connect on demand, reuse, reconnect after a drop
 # ---------------------------------------------------------------------------
 
+CONNECT_TIMEOUT_MS = 10000
+RECONNECT_PAUSE_S = 2      # after a failed attempt, waiting requests fail at once instead of queueing
 _playwright_ctx = None
 _browser: Optional[Browser] = None
+_connect_lock = asyncio.Lock()
+_retry_at = 0.0
+
+async def get_browser() -> Browser:
+    """The connected browser; reconnects after a drop, one attempt at a time."""
+    global _playwright_ctx, _browser, _retry_at
+    async with _connect_lock:
+        if _browser is not None and _browser.is_connected():
+            return _browser
+        if time.monotonic() < _retry_at:
+            raise RuntimeError("Playwright not connected")
+        _browser = None
+        try:
+            if _playwright_ctx is None:
+                _playwright_ctx = await async_playwright().start()
+            _browser = await _playwright_ctx.chromium.connect(PLAYWRIGHT_WS, timeout=CONNECT_TIMEOUT_MS)
+        except Exception as e:
+            _retry_at = time.monotonic() + RECONNECT_PAUSE_S
+            log.warning(f"Playwright connect to {PLAYWRIGHT_WS} failed: {e}")
+            raise
+        log.info("Playwright connected")
+        return _browser
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _playwright_ctx, _browser
-    log.info(f"Connecting to Playwright server at {PLAYWRIGHT_WS}")
-    _playwright_ctx = await async_playwright().start()
-    _browser = await _playwright_ctx.chromium.connect(PLAYWRIGHT_WS)
-    log.info("Playwright connected, ready")
-    yield
+    yield  # the first request that needs the browser connects
     log.info("Shutting down")
-    if _browser:
-        await _browser.close()
+    try:
+        if _browser:
+            await _browser.close()
+    except Exception as e:
+        log.warning(f"Browser close failed: {e}")
     if _playwright_ctx:
         await _playwright_ctx.stop()
 
@@ -78,8 +102,9 @@ app = FastAPI(title="web-extractor", lifespan=lifespan)
 
 async def fetch_and_extract(url: str) -> Document:
     """Fetch one URL via Playwright, extract main content with Trafilatura."""
-    page = await _browser.new_page()
+    page = None
     try:
+        page = await (await get_browser()).new_page()
         await page.goto(url, timeout=PAGE_TIMEOUT_MS, wait_until="domcontentloaded")
         html = await page.content()
         title = await page.title()
@@ -90,7 +115,11 @@ async def fetch_and_extract(url: str) -> Document:
             metadata={"source": url, "title": "", "error": str(e)},
         )
     finally:
-        await page.close()
+        if page is not None:
+            try:
+                await page.close()
+            except Exception as e:
+                log.warning(f"Page close failed for {url}: {e}")
 
     # Trafilatura does structure-aware main-content extraction.
     # Strips nav/footer/sidebar/comments/ads. Returns plain text.
@@ -128,7 +157,9 @@ async def fetch_and_extract(url: str) -> Document:
 
 @app.post("/load", response_model=List[Document])
 async def load_urls(req: LoadRequest):
-    if not _browser:
+    try:
+        await get_browser()
+    except Exception:
         raise HTTPException(status_code=503, detail="Playwright not connected")
 
     # Bounded concurrency — don't slam Playwright server with 20 parallel pages
@@ -147,4 +178,8 @@ async def load_urls(req: LoadRequest):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "browser_connected": _browser is not None}
+    try:
+        await get_browser()
+    except Exception:
+        return JSONResponse(status_code=503, content={"status": "error", "browser_connected": False})
+    return {"status": "ok", "browser_connected": True}

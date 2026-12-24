@@ -12,11 +12,19 @@
 #   aetulla enable n8n | disable n8n             turn the optional n8n on or off (its data is always kept)
 #   aetulla owui bootstrap                       first admin + narrow API key (never overwrites; used by setup.sh)
 #   aetulla owui apply [--dry-run] [--only ...]  apply config/openwebui/*.json through Open WebUI's admin API
+#   aetulla credentials [qdrant|qdrant-ro|mem0] [--export]   default: qdrant-ro (read-only)
 # Env: AETULLA_BACKUP_DIR (default ~/.aetulla/backups)  AETULLA_BACKUP_KEEP (default 3)
 #      HEALTH_FORCE_FAIL=svc[,svc]  (testing the rollback path)
 set -o pipefail
-AET_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AET_ROOT="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 export AET_ROOT
+
+# Read credentials without initializing services.
+if [[ ${1:-} == credentials ]]; then
+    shift
+    exec python3 -I "$AET_ROOT/lib/keys.py" credentials "$AET_ROOT/.env" "$@"
+fi
+
 # shellcheck disable=SC1091  # path is computed from this script's location
 source "$AET_ROOT/lib/aetulla.sh"
 
@@ -30,5 +38,5 @@ case "${1:-}" in
     disable)  shift; cmd_disable "$@" ;;
     owui)     shift; exec python3 -I "$AET_ROOT/lib/owui.py" "$@" ;;
     lock)     shift; cmd_lock "$@" ;;
-    *)        sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *)        sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

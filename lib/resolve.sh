@@ -76,6 +76,7 @@ resolve_targets() {
 # Services that share PY_BASE_DIGEST (web-extractor, tts): one base bump must rebuild ALL of them.
 # Stale = image exists but its aetulla.base-digest label differs from the base we want (no label = stale).
 PY_DEPENDENTS="web-extractor tts"
+(( BROWSER_ON )) || PY_DEPENDENTS="tts"      # pair off: web-extractor is not built, checked or updated
 stale_dependents() { # stale_dependents WANTED_DIGEST SERVICE...  -> names of services to rebuild
     local want=$1 s img lab; shift
     for s in "$@"; do
@@ -102,10 +103,12 @@ build_rows() {
     local cur steps
     cur=$(cur_or "$(tag_of "$(ctr_image open-webui)")" "$(lock_val_eff OPENWEBUI_VERSION)")
     row open-webui "$cur" "$T_OWUI" "$N_OWUI"
-    cur=$(cur_or "$(ctr_pw_version playwright)" "$(lock_val_eff PLAYWRIGHT_VERSION)")
-    row playwright "$cur" "$T_PW" "${N_PW:-rebuild; = version bundled in Open WebUI}"
-    cur=$(cur_or "$(ctr_pw_version web-extractor)" "$(lock_val_eff PLAYWRIGHT_VERSION)")
-    row web-extractor "$cur" "$T_PW" "${N_PW:-rebuild with the Playwright client above}"
+    if (( BROWSER_ON )); then
+        cur=$(cur_or "$(ctr_pw_version playwright)" "$(lock_val_eff PLAYWRIGHT_VERSION)")
+        row playwright "$cur" "$T_PW" "${N_PW:-rebuild; = version bundled in Open WebUI}"
+        cur=$(cur_or "$(ctr_pw_version web-extractor)" "$(lock_val_eff PLAYWRIGHT_VERSION)")
+        row web-extractor "$cur" "$T_PW" "${N_PW:-rebuild with the Playwright client above}"
+    fi
     if (( N8N_ON )); then
         cur=$(cur_or "$(tag_of "$(ctr_image n8n)")" "$(lock_val_eff N8N_VERSION)")
         row n8n "$cur" "$T_N8N" "$N_N8N"

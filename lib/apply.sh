@@ -106,7 +106,12 @@ apply_init() {
 # Mem0 Filter inside the (new) open-webui container, with its saved valves, on a stored memory used as
 # the query, and require that inlet() actually injected that memory. Read-only: one embed + one Qdrant
 # search; outlet() (the write path) is never called. rc 3 = nothing stored yet (cannot verify) = pass.
+# A filter the user switched off is not run at all.
 hc_filter_recall() {
+    local s
+    s=$(filter_state) || return 1
+    hc_filter "$s" || return 1
+    [[ "$s" == 1 ]] || { echo "Mem0 filter is disabled: recall check skipped"; return 0; }
     docker exec -i "$(cn open-webui)" python3 - <<'PY'
 import asyncio, inspect, json, sqlite3, requests
 db = sqlite3.connect("file:/app/backend/data/webui.db?mode=ro", uri=True)
@@ -180,6 +185,7 @@ apply_health() { # apply_health COMPONENT -> 0 healthy; failures are listed in F
         n8n)         wait_for n8n 180 http200 "http://127.0.0.1:$(env_get "$env" N8N_PORT 5678)/healthz"
                      wait_for n8n-data 60 hc_n8n_data ;;
         open-webui)  wait_for open-webui 300 hc_openwebui; wait_for mem0-filter 30 hc_filter
+                     filter_off_notice
                      wait_for filter-recall 120 hc_filter_recall
                      if [[ $AET_CHAT_BASELINE == ok ]]; then chat_check 60; fi ;;
         mem0)        wait_for mem0 120 http200 "http://127.0.0.1:$(env_get "$env" MEM0_PORT 8765)/docs"
@@ -488,7 +494,7 @@ apply_litellm_if_installed() { # apply_litellm_if_installed CUR_VERSION CUR_DIGE
 update_apply_latest() {
     echo "Aetulla update (channel: latest)"
     preflight_light
-    net_ok || { ok "offline — update check skipped. Nothing was changed."; return 0; }
+    net_ok || { ok "offline — update check skipped. No service versions were changed."; filter_deferred_notice; return 0; }
     preflight; git_mode; apply_init
     ensure_stack_up          # stopped after a reboot/prune: start it on the locked versions first (not "pre-state unreadable")
     info "GitHub API: $(res github-rate || echo unknown)"
@@ -527,9 +533,10 @@ update_apply_latest() {
         want_py=${T_PY:-$old_py}
         # shellcheck disable=SC2046,SC2086  # PY_DEPENDENTS is a space-separated list on purpose
         stale_py=" $(stale_dependents "$want_py" $PY_DEPENDENTS | tr '\n' ' ')"
-        if [[ -n $T_PW && $T_PW != "$c_pw" ]]; then pw_chg=1; fi
+        if (( BROWSER_ON )) && [[ -n $T_PW && $T_PW != "$c_pw" ]]; then pw_chg=1; fi
         if [[ -n $T_PY && $T_PY != "$old_py" ]]; then py_chg=1; fi
         if (( pw_chg || py_chg )) || [[ $stale_py == *" web-extractor "* ]]; then need_web=1; fi
+        (( BROWSER_ON )) || need_web=0
         if docker image inspect "$(local_image_name tts)" >/dev/null 2>&1 && { (( py_chg )) || [[ $stale_py == *" tts "* ]]; }; then need_tts=1; extra=tts; fi
         svcs="web-extractor"; (( pw_chg )) && svcs="playwright web-extractor"
         olab=""; nlab=""
@@ -538,10 +545,14 @@ update_apply_latest() {
         if [[ -z $olab ]]; then olab="older base"; nlab="py $(disp "$want_py")"; fi
         name="web-extractor"; (( pw_chg )) && name="playwright+web-extractor"; (( need_tts )) && name="$name+tts"
         kv="PLAYWRIGHT_VERSION=${T_PW:-$c_pw} PY_BASE_DIGEST=$want_py"
+        (( BROWSER_ON )) || kv="PY_BASE_DIGEST=$want_py"
         if (( need_web )); then
             apply_component "$name" "$svcs" build "$kv" "$olab" "$nlab" "" "$extra" playwright
         elif (( need_tts )); then
             apply_component tts tts build-only "$kv" "$olab" "$nlab"
+        elif (( py_chg )); then      # nothing here uses it now: record it for the next build
+            lock_set PY_BASE_DIGEST "$want_py"; persist_lock
+            res_add "python base" "$(disp "$old_py")" "$(disp "$T_PY")" updated "recorded only"
         fi
     fi
     # 3 stt: own base (CUDA), build only (the voice profile is never started here)
@@ -553,7 +564,9 @@ update_apply_latest() {
     # 4b LiteLLM gateway (OPTIONAL: only while its container runs)
     apply_litellm_if_installed "$c_ll" "$d_ll"
     # 5 Open WebUI: pre-check + REQUIRED filter-recall; failure restores its image AND its DB
-    want open-webui && [[ -n $T_OWUI && $T_OWUI != "$c_owui" ]] && apply_component open-webui open-webui pull "OPENWEBUI_VERSION=$T_OWUI" "$c_owui" "$T_OWUI" pre_open_webui
+    local kv_owui="OPENWEBUI_VERSION=$T_OWUI"      # pair off: its Playwright version still follows Open WebUI
+    if (( ! BROWSER_ON )) && [[ -n $T_PW ]]; then kv_owui="$kv_owui PLAYWRIGHT_VERSION=$T_PW"; fi
+    want open-webui && [[ -n $T_OWUI && $T_OWUI != "$c_owui" ]] && apply_component open-webui open-webui pull "$kv_owui" "$c_owui" "$T_OWUI" pre_open_webui
     # 6 mem0 (rebuild from newest upstream base + patch-source check)
     want mem0 && [[ -n $T_MEM0 && $T_MEM0 != "$old_mem0" ]] && apply_component mem0 mem0 build "MEM0_BASE_DIGEST=$T_MEM0" "$(disp "$old_mem0")" "$(disp "$T_MEM0")" pre_mem0
     # 7 Ollama binary (opt-in)

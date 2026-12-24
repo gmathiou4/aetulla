@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Open WebUI settings as code:  aetulla owui apply [--dry-run] [--only auth,tasks,functions,models]
 
-`aetulla owui bootstrap` (installer): on a first boot create the admin and write ~/.aetulla/owui-admin; turn on
-restricted API keys; write the admin's API key to ~/.aetulla/owui-api-key. Existing files are NEVER overwritten
-and an existing API key is reused (Open WebUI keeps one per user; creating another would revoke it).
+`aetulla owui bootstrap` (installer): on a first boot create the admin and write owui-admin; turn on restricted
+API keys; write the admin's API key to owui-api-key. At a terminal the new admin's password is asked for (hidden);
+otherwise it is random. Both files are in ~/.aetulla/instances/<project>/ (flat in a
+nondefault AETULLA_HOME). Older shared ~/.aetulla/ files are used only after sign-in proves they fit this server.
+Existing credential files are NEVER overwritten and an existing API key is reused (Open WebUI keeps one per user;
+creating another would revoke it). A sign-up whose result is unknown keeps its sign-in details in owui-admin.pending;
+the next bootstrap signs in with them and never signs up a second time.
+`aetulla owui key-file` prints the API key file that the chat and egress probes read. On an updated install it first
+signs in with the shared pair and records it if it fits; it creates and changes no credential.
 
 Files in config/openwebui/: admin.json (API-key + task settings), functions.json (function code from the repo),
 models.json (default model; models to HIDE - never disable: a disabled base model breaks the models built on it).
 
-Auth: ~/.aetulla/owui-admin (line 1 email, line 2 password, mode 600). Never printed, never on a command line.
+Auth: owui-admin (line 1 email, line 2 password, mode 600). Never printed, never on a command line.
   1. POST /api/v1/auths/signin    -> a normal sign-in token. Used for ONE call (step 2) and dropped.
   2. POST /api/v1/auths/sessions  -> a 15-minute access token tied to a server-side session.
   3. DELETE /api/v1/auths/sessions/{id} when done, which revokes it.
@@ -19,18 +25,24 @@ API-key endpoint restrictions apply to `sk-` keys only (utils/auth.py get_curren
 Fails closed: any unexpected answer stops the run. A change is preceded by `aetulla backup webui`.
 """
 import contextlib
+import getpass
+import http.client
 import json
 import os
 import re
 import secrets
+import shlex
 import stat
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "lib"))      # python3 -I leaves the script folder out
+import filter_sync  # noqa: E402
 
 # config/openwebui/admin.json uses Open WebUI's config keys; the admin API uses these form fields.
 ADMIN_FIELDS = {
@@ -54,6 +66,10 @@ class OwuiError(Exception):
     def __init__(self, message, code=None):
         super().__init__(message)
         self.code = code
+
+
+class AccountError(OwuiError):
+    """The server does not accept these credentials as an administrator."""
 
 
 def dotenv(path):
@@ -115,6 +131,60 @@ def base_url(env):
     return url
 
 
+def project_name(root, environ):
+    """The compose project of this checkout, found the way setup.sh finds it."""
+    name = environ.get("COMPOSE_PROJECT_NAME")
+    env_file = os.path.join(root, ".env")
+    if not name and os.path.exists(env_file):
+        with open(env_file, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("COMPOSE_PROJECT_NAME="):         # the first one, as prev() and unquote() read it
+                    name = re.sub(r"""^["']|["']$""", "", line.rstrip("\n").split("=", 1)[1])
+                    break
+    if not name:                                                     # setup.sh legacy_project
+        folder = os.path.basename(os.path.abspath(root))
+        name = re.sub(r"[^A-Za-z0-9_-]", "", folder).lower().lstrip("-_") or "aetulla"
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):               # setup.sh valid_project
+        raise OwuiError(f"COMPOSE_PROJECT_NAME is not valid: {name!r}")
+    return name
+
+
+def credential_paths(root, environ):
+    """Where the credentials can be. Only computes: the caller decides which pair to use.
+
+    -> {"project": name, "scoped": (admin file, key file), "legacy": (admin file, key file) or None}
+    A nondefault AETULLA_HOME already separates installs: its flat files are "scoped" and there is no legacy pair.
+    """
+    project = project_name(root, environ)
+    default = os.path.join(environ.get("HOME") or os.path.expanduser("~"), ".aetulla")
+    state = environ.get("AETULLA_HOME") or default
+    key_file = environ.get("AETULLA_OWUI_KEY_FILE")
+
+    def pair(folder):
+        return os.path.join(folder, "owui-admin"), key_file or os.path.join(folder, "owui-api-key")
+
+    if os.path.abspath(state) != os.path.abspath(default):
+        return {"project": project, "scoped": pair(state), "legacy": None}
+    return {"project": project, "scoped": pair(os.path.join(state, "instances", project)), "legacy": pair(state)}
+
+
+def legacy_marker(paths):
+    """Its presence says a sign-in verified that this project uses the shared pair."""
+    return os.path.join(os.path.dirname(paths["scoped"][0]), "owui-legacy")
+
+
+def api_key_file(root, environ):
+    """The API key file the probes read. The shared key is used only if it was verified for this project."""
+    override = environ.get("AETULLA_OWUI_KEY_FILE")
+    if override:
+        return override
+    paths = credential_paths(root, environ)
+    scoped_admin, scoped_key = paths["scoped"]
+    if paths["legacy"] and not os.path.exists(scoped_admin) and os.path.exists(legacy_marker(paths)):
+        return paths["legacy"][1]
+    return scoped_key
+
+
 def read_admin(path):
     try:
         mode = stat.S_IMODE(os.stat(path).st_mode)
@@ -122,7 +192,7 @@ def read_admin(path):
         raise OwuiError(f"{path} is missing (line 1 email, line 2 password, chmod 600)") from None
     if mode & 0o077:
         raise OwuiError(f"{path} is mode {mode:o}; it must be 600")
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         lines = f.read().splitlines()
     if len(lines) < 2 or not lines[0].strip() or not lines[1]:
         raise OwuiError(f"{path} needs the email on line 1 and the password on line 2")
@@ -154,16 +224,21 @@ class Client:
             if not path.startswith("/api/v1/auths/s"):      # sign-in and session answers are never echoed
                 detail = " " + e.read()[:200].decode(errors="replace")
             raise OwuiError(f"{method} {path}: HTTP {e.code}{detail}", e.code) from None
-        except (urllib.error.URLError, ValueError) as e:
+        except (OSError, http.client.HTTPException, ValueError) as e:   # a lost or cut-off answer is not always URLError
             raise OwuiError(f"{method} {path}: {type(e).__name__}") from None
 
 
 @contextlib.contextmanager
 def admin_session(client, email, password):
     """Yields call(method, path, body) bound to a 15-minute session, revoked on the way out."""
-    signin = client.call("POST", "/api/v1/auths/signin", {"email": email, "password": password})
+    try:
+        signin = client.call("POST", "/api/v1/auths/signin", {"email": email, "password": password})
+    except OwuiError as e:
+        if e.code not in (400, 401, 403):
+            raise
+        raise AccountError(f"sign-in was refused ({e}).") from None
     if signin.get("role") != "admin" or not signin.get("token"):
-        raise OwuiError("sign-in did not return an admin session (wrong account, or MFA is on)")
+        raise AccountError("sign-in did not return an admin session (wrong account, or MFA is on).")
     session = client.call("POST", "/api/v1/auths/sessions", {"name": "aetulla-cli"}, token=signin["token"])
     del signin
     token, sid = session["token"], session["session_id"]
@@ -244,6 +319,9 @@ def plan_functions(api, root, env, spec):
         path = f"/api/v1/functions/id/{urllib.parse.quote(fid)}"
         live = api("GET", path)
         if live["content"].rstrip() == content.rstrip():
+            continue
+        if fid == "mem0_memory" and filter_sync.decide(live["content"], content) == 4:
+            print(f"! function {fid}: edited, its code is left as it is", file=sys.stderr)
             continue
         version = lambda text: (re.search(r"^version:\s*(\S+)", text, re.M) or [None, "?"])[1]
 
@@ -355,37 +433,186 @@ def write_new(path, text):
     """Create `path` with mode 600. Never overwrites: raises FileExistsError."""
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
 
 
-def ensure_admin(client, path, email):
-    """-> True if usable credentials are in `path` (existing file, or a first admin created now)."""
-    if os.path.exists(path):
-        print(f"✓ admin file exists, left as is: {path}")
-        return True
-    if not client.call("GET", "/api/config").get("onboarding"):
-        print(f"! Open WebUI already has users and {path} is missing. Nothing was created. To finish, put your admin\n"
-              f"  email (line 1) and password (line 2) in that file (chmod 600) and run: aetulla owui bootstrap")
-        return False
-    password = secrets.token_urlsafe(32)
-    write_new(path, f"{email}\n{password}\n")           # saved BEFORE the account exists: it can never be lost
+def pick_pair(client, paths):
+    """-> ((admin file, key file) or None, True if the server has no account yet).
+
+    A scoped administrator wins. Without one the server decides first: an empty one gets the scoped pair, whatever
+    shared files exist; only a populated one may belong to the shared (legacy) administrator.
+    """
+    scoped, legacy = paths["scoped"], paths["legacy"]
+    if os.path.exists(scoped[0]):
+        return scoped, False
+    if client.call("GET", "/api/config").get("onboarding"):
+        return scoped, True
+    if legacy and os.path.exists(legacy[0]):
+        return legacy, False
+    return None, False
+
+
+def remove_if_there(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+
+
+def refused(client, problem, pair, paths):
+    """Sign-in did not work: say how to finish, which differs on a server without any account."""
+    if client.call("GET", "/api/config").get("onboarding"):
+        old = " and ".join(p for p in pair if os.path.exists(p))
+        print(f"! {problem}\n  Open WebUI has no account yet. Move {old} away, then run: bin/aetulla owui bootstrap",
+              file=sys.stderr)
+        return 3
+    return unfinished(problem, paths)
+
+
+def unfinished(problem, paths):
+    admin = paths["scoped"][0]
+    print(f"! {problem}\n  No account was created and no credential file was overwritten. To finish:\n"
+          f"  1. run: mkdir -p {shlex.quote(os.path.dirname(admin))}\n"       # a new install has no such folder yet
+          f"  2. put this Open WebUI's admin email (line 1) and password (line 2) in {admin}\n"
+          f"  3. run: chmod 600 {shlex.quote(admin)}\n"
+          f"  4. run: bin/aetulla owui bootstrap", file=sys.stderr)
+    return 3
+
+
+def pending_file(admin_file):
+    """Sign-in details of a sign-up that is not confirmed yet."""
+    return admin_file + ".pending"
+
+
+def promote(pending, path):
+    os.link(pending, path)                  # one step, and unlike a rename it never overwrites
+    os.remove(pending)
+
+
+def can_ask() -> bool:
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def choose_password(email: str) -> str:
+    """The new admin's password: typed hidden at a terminal, random when there is nobody to ask."""
+    if not can_ask():
+        return secrets.token_urlsafe(32)
+    intro = (f"Choose a password for Open WebUI.\n  Your sign-in email: {email}\n"
+             "  Nothing appears while you type the password.\n")
+    stopped = "no account was created. Run ./setup.sh again"
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)      # never fall back to visible typing
+            while True:
+                try:
+                    password = getpass.getpass(intro + "Password: ")
+                    if password.splitlines() != [password]:             # read_admin must get back what was typed
+                        problem = "The password is empty or contains a line-break character."
+                    elif password != getpass.getpass("Repeat it: "):
+                        problem = "The two passwords differ."
+                    else:
+                        return password
+                except UnicodeDecodeError:
+                    problem = "The typed text could not be read."
+                intro = f"\n{problem} Try again.\n"
+    except getpass.GetPassWarning:
+        raise OwuiError(f"this terminal cannot hide the password, so {stopped}") from None
+    except (EOFError, KeyboardInterrupt):
+        raise OwuiError(f"password entry was cancelled, so {stopped}") from None
+    except OSError as e:
+        raise OwuiError(f"cannot read the password ({e.strerror}), so {stopped}") from None
+
+
+def create_admin(client, path, email, password):
+    """Create the first administrator of an empty server; its sign-in details go to `path`."""
+    pending = pending_file(path)
+    write_new(pending, f"{email}\n{password}\n")        # saved BEFORE the account exists: it can never be lost
+    unknown = (f"The sign-in details are kept in {pending}. Run: bin/aetulla owui bootstrap\n"
+               "  When that succeeds, run: bin/aetulla owui apply")     # bootstrap applies only the API-key settings
     try:
         made = client.call("POST", "/api/v1/auths/signup", {"name": "Admin", "email": email, "password": password})
-    except OwuiError:
-        os.remove(path)                                   # our own file from a moment ago; no account was made
-        raise
-    if made.get("role") != "admin":
-        os.remove(path)
-        raise OwuiError("sign-up did not produce an admin account")
+    except OwuiError as e:
+        if e.code in (400, 401, 403, 409, 422, 429):     # the server refused: no account was made
+            os.remove(pending)
+            raise OwuiError(f"Open WebUI refused the sign-up ({e}). Check the email, or try a shorter password. "
+                            "Then run ./setup.sh again.", e.code) from None
+        raise OwuiError(f"it is not known whether the sign-up worked ({e}). {unknown}") from None
+    if not isinstance(made, dict) or made.get("role") != "admin":
+        raise OwuiError(f"sign-up did not confirm an admin account. {unknown}")
+    promote(pending, path)
     print(f"✓ first admin created; sign-in details are in {path} (mode 600)")
-    return True
+
+
+def recover_pending(client, pending, path):
+    """Settle an unconfirmed sign-up by signing in. -> None, or why it is still undecided."""
+    if client.call("GET", "/api/config").get("onboarding"):
+        return "Open WebUI reports no account yet."
+    try:
+        with admin_session(client, *read_admin(pending)):
+            pass
+    except AccountError as e:
+        return str(e)
+    promote(pending, path)
+    print(f"✓ the earlier sign-up is confirmed; sign-in details are in {path} (mode 600)")
+    return None
+
+
+def undecided(problem, pending):
+    print(f"! {problem}\n  An earlier sign-up of this install is not confirmed. No new sign-up was sent. Its sign-in details are\n"
+          f"  kept in {pending}\n  Run bin/aetulla owui bootstrap again when Open WebUI is ready. Only if you know that no account\n"
+          f"  was made with them, delete that file first.", file=sys.stderr)
+    if problem == "Open WebUI reports no account yet.":
+        print("  If it still reports no account after a few minutes, delete that file and run ./setup.sh again.",
+              file=sys.stderr)
+    return 3
+
+
+def key_matches(api, path):
+    """True if the key stored in `path` is the signed-in account's key. Only reads."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            stored = f.read().strip()
+    except OSError as e:
+        raise OwuiError(f"cannot read {path}: {e.strerror}") from None
+    try:
+        key = api("GET", "/api/v1/auths/api_key")["api_key"]
+    except OwuiError as e:
+        if e.code != 404:
+            raise
+        return False
+    return bool(stored) and secrets.compare_digest(stored.encode(), (key or "").encode())
+
+
+def adopt_legacy(root: str, environ) -> None:
+    """An updated install: record the shared pair once sign-in proves it fits this server."""
+    paths = credential_paths(root, environ)
+    legacy, admin = paths["legacy"], paths["scoped"][0]
+    if (environ.get("AETULLA_OWUI_KEY_FILE") or not legacy or os.path.exists(legacy_marker(paths))
+            or os.path.exists(admin) or os.path.exists(pending_file(admin))
+            or not os.path.exists(legacy[1])):
+        return
+    env = settings_env(root, environ.get("AETULLA_HOME") or os.path.expanduser("~/.aetulla"))
+    with open(legacy[1], encoding="utf-8") as f:
+        key = f.readline().strip()
+    try:                                    # the key alone is proof enough: the password may have changed since
+        Client(base_url(env)).call("GET", "/api/models", token=key)
+        write_new(legacy_marker(paths), "legacy\n")
+        return
+    except OwuiError as e:
+        if e.code not in (401, 403) or not os.path.exists(legacy[0]):
+            raise
+    with admin_session(Client(base_url(env)), *read_admin(legacy[0])) as api:
+        if not key_matches(api, legacy[1]):
+            raise OwuiError(f"{legacy[1]} is not the API key of the account in {legacy[0]}")
+        write_new(legacy_marker(paths), "legacy\n")
 
 
 def ensure_api_key(api, path):
+    """-> False if `path` holds a key that is not this account's; it is left untouched."""
     if os.path.exists(path):
+        if not key_matches(api, path):
+            return False
         print(f"✓ API key file exists, left as is: {path}")
-        return
+        return True
     try:
         key = api("GET", "/api/v1/auths/api_key")["api_key"]
         how = "existing key reused"
@@ -396,28 +623,86 @@ def ensure_api_key(api, path):
         how = "new key created"
     write_new(path, key + "\n")
     print(f"✓ API key written to {path} (mode 600, {how})")
+    return True
 
 
-def bootstrap(client, root, env, state, backup):
-    admin_file = os.path.join(state, "owui-admin")
-    key_file = os.environ.get("AETULLA_OWUI_KEY_FILE") or os.path.join(state, "owui-api-key")
-    email = env.get("AETULLA_ADMIN_EMAIL") or "admin@aetulla.local"
-    if not ensure_admin(client, admin_file, email):
+def print_sign_in(env: dict, email: str, password_note: str) -> None:
+    """What the user needs for the first sign-in. Never the password itself."""
+    print(f"✓ Open WebUI sign-in\n"
+          f"  address   http://localhost:{env.get('OPEN_WEBUI_PORT') or 3000}\n"
+          f"  email     {email}\n"
+          f"  password  {password_note}")
+
+
+def bootstrap(client, root, env, paths, backup):
+    admin, pending = paths["scoped"][0], pending_file(paths["scoped"][0])
+    if not os.path.exists(admin) and os.path.exists(pending):
+        problem = recover_pending(client, pending, admin)
+        if problem:
+            return undecided(problem, pending)
+    pair, empty = pick_pair(client, paths)
+    if pair is None:
+        return unfinished("Open WebUI already has users and there is no sign-in file for this install.", paths)
+    admin_file, key_file = pair
+    shared = pair == paths["legacy"]
+    # tells later readers that this project uses the shared pair; not a secret
+    marker = legacy_marker(paths)
+    if not shared:
+        remove_if_there(marker)                 # a shared pair loses it only when proven wrong, not on a passing error
+    if empty:
+        if os.path.exists(key_file):
+            print(f"! Open WebUI has no account yet, but a key file already exists: {key_file}\n"
+                  f"  It is left as is. Move it away and run: bin/aetulla owui bootstrap", file=sys.stderr)
+            return 3
+        email = env.get("AETULLA_ADMIN_EMAIL") or f"admin@aetulla-{secrets.token_hex(8)}.local"
+        password_note = ("the one you just chose" if can_ask() else
+                         f"a random one, as there was no terminal to ask at: line 2 of {admin_file}")
+        create_admin(client, admin_file, email, choose_password(email))
+    else:
+        print(f"✓ admin file exists, left as is: {admin_file}")
+        password_note = f"the one this account already has (sign-in file: {admin_file}, line 2)"
+    try:
+        email, password = read_admin(admin_file)
+        with admin_session(client, email, password) as api:
+            apply_plan(build_plan(api, root, env, ("auth",)), False, backup)    # keys on AND restricted, before any key
+            key_ok = ensure_api_key(api, key_file)
+    except AccountError as e:
+        if shared:
+            remove_if_there(marker)
+        return refused(client, str(e), pair, paths)
+    if not key_ok:
+        problem = f"{key_file} is not the API key of the account in {admin_file}. It is left as is."
+        if shared:
+            remove_if_there(marker)
+            return unfinished(problem, paths)
+        print(f"! {problem}\n  Move it away and run: bin/aetulla owui bootstrap", file=sys.stderr)
         return 3
-    with admin_session(client, *read_admin(admin_file)) as api:
-        apply_plan(build_plan(api, root, env, ("auth",)), False, backup)    # keys on AND restricted, before any key
-        ensure_api_key(api, key_file)
+    if shared and not os.path.exists(marker):
+        write_new(marker, "legacy\n")
+    print_sign_in(env, email, password_note)
     return 0
 
 
 def main(argv):
     usage = "usage: aetulla owui apply [--dry-run] [--only auth,tasks,functions,models] | aetulla owui bootstrap"
+    if argv == ["key-file"]:
+        try:
+            adopt_legacy(ROOT, os.environ)
+        except (OwuiError, OSError) as e:
+            print(f"! older sign-in files not verified: {e}", file=sys.stderr)   # stdout stays the path only
+        try:
+            print(api_key_file(ROOT, os.environ))
+        except OwuiError as e:
+            print(f"✗ {e}", file=sys.stderr)
+            return 1
+        return 0
     if argv == ["bootstrap"]:
         try:
             state = os.environ.get("AETULLA_HOME") or os.path.expanduser("~/.aetulla")
             env = settings_env(ROOT, state)
             desired_settings(ROOT, env)
-            return bootstrap(Client(base_url(env)), ROOT, env, state, lambda: backup_webui(ROOT))
+            paths = credential_paths(ROOT, os.environ)
+            return bootstrap(Client(base_url(env)), ROOT, env, paths, lambda: backup_webui(ROOT))
         except OwuiError as e:
             print(f"✗ {e}", file=sys.stderr)
             return 1
@@ -439,9 +724,22 @@ def main(argv):
         env = settings_env(ROOT, state)
         desired_settings(ROOT, env)                             # fail on bad config before signing in
         client = Client(base_url(env))
-        email, password = read_admin(os.path.join(state, "owui-admin"))
-        with admin_session(client, email, password) as api:
-            apply_plan(build_plan(api, ROOT, env, only), dry_run, lambda: backup_webui(ROOT))
+        paths = credential_paths(ROOT, os.environ)
+        admin, pending = paths["scoped"][0], pending_file(paths["scoped"][0])
+        if not os.path.exists(admin) and os.path.exists(pending):
+            print("! The admin sign-up of this install is not confirmed yet. Run: bin/aetulla owui bootstrap", file=sys.stderr)
+            return 3
+        pair, empty = pick_pair(client, paths)
+        if empty:
+            print("! Open WebUI has no account yet. Run: bin/aetulla owui bootstrap", file=sys.stderr)
+            return 3
+        if pair is None:
+            return unfinished("Open WebUI already has users and there is no sign-in file for this install.", paths)
+        try:
+            with admin_session(client, *read_admin(pair[0])) as api:
+                apply_plan(build_plan(api, ROOT, env, only), dry_run, lambda: backup_webui(ROOT))
+        except AccountError as e:
+            return refused(client, str(e), pair, paths)
     except OwuiError as e:
         print(f"✗ {e}", file=sys.stderr)
         return 1

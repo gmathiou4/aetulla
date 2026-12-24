@@ -15,9 +15,10 @@ profile_list() { # profile_list VALUE... -> one profile name per line, no duplic
 profile_join() { profile_list "$@" | paste -sd, -; }
 
 # The process environment is added to .env, not preferred over it: `COMPOSE_PROFILES=voice` in a shell must not turn n8n off.
-n8n_in_profiles() { # n8n_in_profiles FILE
-    profile_list "$(env_value "$1" COMPOSE_PROFILES)" "${COMPOSE_PROFILES:-}" | grep -xE 'n8n|\*' >/dev/null
+in_profiles() { # in_profiles FILE NAME
+    profile_list "$(env_value "$1" COMPOSE_PROFILES)" "${COMPOSE_PROFILES:-}" | grep -xE "$2|\*" >/dev/null
 }
+n8n_in_profiles() { in_profiles "$1" n8n; }
 n8n_decided() { [[ -n "$(env_value "$1" AETULLA_N8N_DECIDED)" ]]; }
 n8n_data_exists() { docker volume inspect "$1_n8n_data" >/dev/null 2>&1; }   # n8n_data_exists PROJECT
 n8n_enabled() { # n8n_enabled FILE PROJECT
