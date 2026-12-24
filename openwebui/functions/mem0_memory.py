@@ -1,7 +1,7 @@
 """
 title: Mem0 Memory
 author: aetulla
-version: 1.4.2
+version: 1.4.3
 description: >
   Ambient long-term memory via local OpenMemory + Qdrant + Ollama.
   inlet  = semantic recall (Ollama embed -> Qdrant filtered vector search -> inject).
@@ -31,12 +31,18 @@ description: >
   short one: OpenMemory does not answer while it extracts facts from the previous turn, and a short
   timeout turned that wait into `memory unavailable`.
   1.4.2: the Qdrant calls send an API key (valve qdrant_api_key, else env QDRANT_READ_ONLY_API_KEY).
+  1.4.3: recall runs on its own 4-worker pool, never on Open WebUI's event loop, under one overall deadline
+  (valve recall_timeout, 15 s). Any failure injects nothing and shows `memory unavailable`; one log line with
+  the step and the error type only.
 requirements: requests
 """
 
+import asyncio
+import copy
 import os
 import re
 import requests
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -75,6 +81,40 @@ _RECALL_BLOCK = re.compile(
 
 # Soft-delete guard: this many checks run at a time (each uses the `timeout` valve; see _only_active).
 _GUARD_WORKERS = 8
+
+# Recall runs here, not on Open WebUI's event loop. At most _RECALL_WORKERS recalls run at once; a slot is
+# taken WITHOUT waiting (none free -> `memory unavailable` at once) and given back when the worker really
+# finishes, not when the caller gives up. A running HTTP request cannot be killed: an abandoned worker lives
+# until its own request returns, but it starts no new request once the call is cancelled or past its deadline.
+_RECALL_WORKERS = 4
+_RECALL_POOL = ThreadPoolExecutor(max_workers=_RECALL_WORKERS, thread_name_prefix="aetulla-recall")
+_RECALL_SLOTS = threading.BoundedSemaphore(_RECALL_WORKERS)
+
+
+class _Call:
+    """State of ONE recall. Made on the loop thread, used by the worker, never shared between chats.
+    `v` is a copy of the valves: Open WebUI may replace or change self.valves while the worker runs."""
+
+    def __init__(self, valves):
+        self.v = copy.copy(valves)
+        self.deadline = time.monotonic() + self.v.recall_timeout
+        self.cancel = threading.Event()  # set by the inlet on timeout or cancellation
+        self.step = "embed"  # step the worker is in (a plain string; read by the loop on timeout)
+        self.failed = None  # (step, error type) once anything went wrong; any one error is enough
+
+    def left(self, step: str) -> float:
+        """HTTP timeout for the next request: the `timeout` valve, capped by the time left. Raises when the
+        call was cancelled or the deadline has passed, so no new request starts."""
+        self.step = step
+        left = self.deadline - time.monotonic()
+        if self.cancel.is_set() or left <= 0:
+            raise TimeoutError(step)
+        return min(self.v.timeout, left)
+
+    def fail(self, step: str, exc: BaseException):
+        if self.failed is None:
+            self.failed = (step, type(exc).__name__)
+
 
 # One worker: writes stay in order and never run on Open WebUI's event loop.
 _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aetulla-mem")
@@ -153,6 +193,11 @@ class Filter:
             default=60,
             description="HTTP timeout (s). Inferred writes can be slow on cold model.",
         )
+        recall_timeout: float = Field(
+            default=15.0,
+            gt=0,  # zero or negative is rejected
+            description="Overall limit (s) for one recall: embed + search + state checks together. On expiry nothing is injected.",
+        )
         debug: bool = Field(
             default=False, description="Print to Open WebUI server logs."
         )
@@ -163,85 +208,82 @@ class Filter:
 
     def __init__(self):
         self.valves = self.Valves()
-        # set by the last _recall. Safe to share: nothing awaits between the call and the read.
-        self._recall_failed = False
 
     # ---------- helpers ----------
-    def _recall_error(self, step: str, why):
-        """Remember that recall broke and say so in the server log (never memory or query text)."""
-        self._recall_failed = True
-        print(f"AETULLA-MEM recall failed: {step}: {str(why)[:200]}", flush=True)
-
-    def _qdrant_headers(self) -> dict:
-        key = self.valves.qdrant_api_key or os.environ.get("QDRANT_READ_ONLY_API_KEY", "")
+    def _qdrant_headers(self, v=None) -> dict:
+        v = v or self.valves  # hc_filter_recall calls it with no argument
+        key = v.qdrant_api_key or os.environ.get("QDRANT_READ_ONLY_API_KEY", "")
         return {"api-key": key} if key else {}
 
     def _log(self, *a):
         if self.valves.debug:
             print("[mem0]", *a)
 
-    def _embed(self, text: str) -> Optional[list]:
-        """Embed query via Ollama. Returns 768-dim vector or None on failure."""
+    # The three worker steps below run on a pool thread. They use only `call` (never self.valves), never log
+    # (the inlet writes the one log line), and record a failure with call.fail().
+    def _embed(self, text: str, call: _Call) -> Optional[list]:
+        """Embed query via Ollama. Returns the vector, or None on failure."""
         try:
             r = requests.post(
-                f"{self.valves.ollama_url}/api/embeddings",
-                json={"model": self.valves.embed_model, "prompt": text},
-                timeout=self.valves.timeout,
+                f"{call.v.ollama_url}/api/embeddings",
+                json={"model": call.v.embed_model, "prompt": text},
+                timeout=call.left("embed"),
             )
             r.raise_for_status()
             vec = r.json().get("embedding")
             if not vec:
-                self._recall_error("embed", "no vector in the answer")
-            return vec if vec else None
+                call.fail("embed", ValueError("no vector"))
+            return vec or None
         except Exception as e:
-            self._recall_error("embed", f"{type(e).__name__}: {e}")
+            call.fail("embed", e)
             return None
 
-    def _recall(self, query: str) -> list:
-        """Embed -> Qdrant filtered vector search. Returns list of memory strings."""
-        self._recall_failed = False
-        vec = self._embed(query)
+    def _recall(self, query: str, call: _Call) -> list:
+        """Embed -> Qdrant filtered vector search -> soft-delete guard. Memory strings, or [] on any failure."""
+        vec = self._embed(query, call)
         if not vec:
             return []
         try:
             r = requests.post(
-                f"{self.valves.qdrant_url}/collections/{self.valves.collection}/points/search",
-                headers=self._qdrant_headers(),
+                f"{call.v.qdrant_url}/collections/{call.v.collection}/points/search",
+                headers=self._qdrant_headers(call.v),
                 json={
                     "vector": vec,
-                    "limit": self.valves.top_k,
+                    "limit": call.v.top_k,
                     "with_payload": True,
-                    "score_threshold": self.valves.score_threshold,
+                    "score_threshold": call.v.score_threshold,
                     "filter": {
                         "must": [
-                            {"key": "user_id", "match": {"value": self.valves.user_id}}
+                            {"key": "user_id", "match": {"value": call.v.user_id}}
                         ]
                     },
                 },
-                timeout=self.valves.timeout,
+                timeout=call.left("search"),
             )
             r.raise_for_status()
             # payload text lives under .payload.data (confirmed against live store)
             hits = [h for h in r.json().get("result", []) if h.get("payload", {}).get("data")]
-            hits = self._only_active(hits)
-            return [h["payload"]["data"] for h in hits[: self.valves.top_k]]  # Qdrant order = score, high first
+            hits = self._only_active(hits, call)
+            if call.failed:
+                return []
+            return [h["payload"]["data"] for h in hits[: call.v.top_k]]  # Qdrant order = score, high first
         except Exception as e:
-            self._recall_error("search", f"{type(e).__name__}: {e}")
+            call.fail("search", e)
             return []
 
-    def _only_active(self, hits: list) -> list:
+    def _only_active(self, hits: list, call: _Call) -> list:
         """Soft-delete guard. OpenMemory's DELETE / archive / pause only change the SQL state; the Qdrant vector stays. Keep a hit ONLY if
-        GET /api/v1/memories/{id} says state == 'active'. Fail CLOSED: 404 (no SQL row), any other state, or any error -> the hit is dropped
-        (a transport error or timeout drops ALL hits: no recall is better than recalling something the user deleted).
-        The checks run in parallel (_GUARD_WORKERS at a time, each with the `timeout` valve); map() keeps the input (score) order."""
+        GET /api/v1/memories/{id} says state == 'active'. Fail CLOSED: 404 (no SQL row) or any other state -> the hit is dropped; any
+        error or timeout -> call.failed is set and the caller discards ALL hits (no recall is better than recalling something the user deleted).
+        The checks run in parallel (_GUARD_WORKERS at a time, each capped by the `timeout` valve and the time left); map() keeps the input (score) order."""
         if not hits:
             return []
 
         def check(h):
             try:
                 r = requests.get(
-                    f"{self.valves.openmemory_url}/api/v1/memories/{h['id']}",
-                    timeout=self.valves.timeout,
+                    f"{call.v.openmemory_url}/api/v1/memories/{h['id']}",
+                    timeout=call.left("state check"),
                 )
                 return r.status_code, (r.json().get("state") if r.status_code == 200 else None), None
             except Exception as e:
@@ -251,15 +293,13 @@ class Filter:
             results = list(pool.map(check, hits))
         kept = []
         for h, (code, state, err) in zip(hits, results):
+            if err is None and code not in (200, 404):
+                err = RuntimeError(f"HTTP {code}")
             if err is not None:
-                self._recall_error("state check", f"{type(err).__name__}: {err}")
+                call.fail("state check", err)
                 return []
             if code == 200 and state == "active":
                 kept.append(h)
-            else:
-                self._log("dropped non-active/unknown memory", h["id"], code)
-                if code not in (200, 404):
-                    self._recall_error("state check", f"HTTP {code}")
         return kept
 
     def _store(self, text: str):
@@ -288,7 +328,39 @@ class Filter:
         try:
             await emitter({"type": "status", "data": {"description": text, "done": True}})
         except Exception as e:
-            self._log("status failed:", e)
+            self._log("status failed:", type(e).__name__)
+
+    async def _recall_off_loop(self, query: str) -> Optional[list]:
+        """Run _recall on the recall pool under the overall deadline. Returns the memories, or None on ANY failure
+        (then nothing is injected, whatever the worker returned). One log line per failure: step and error type only,
+        written here on the loop thread, so an abandoned worker never logs late. CancelledError passes through."""
+        call = _Call(self.valves)
+        try:
+            if not _RECALL_SLOTS.acquire(blocking=False):  # no free slot: fail at once, never queue
+                call.fail("pool", RuntimeError("busy"))
+            else:
+                try:
+                    fut = _RECALL_POOL.submit(self._recall, query, call)
+                except BaseException:
+                    _RECALL_SLOTS.release()  # nothing will run, so nothing else gives the slot back
+                    raise
+                fut.add_done_callback(lambda _f: _RECALL_SLOTS.release())  # when the worker REALLY finishes
+                memories = await asyncio.wait_for(
+                    asyncio.wrap_future(fut), timeout=max(0.0, call.deadline - time.monotonic())
+                )
+                if not call.failed:  # read only after the worker is done, so its writes are visible
+                    return memories
+        except asyncio.TimeoutError:
+            call.cancel.set()  # the worker starts no new request
+            call.fail(call.step, TimeoutError())
+        except BaseException as e:
+            call.cancel.set()
+            if not isinstance(e, Exception):  # CancelledError, KeyboardInterrupt: let it through
+                raise
+            call.fail(call.step, e)
+        step, err = call.failed
+        print(f"AETULLA-MEM recall failed: {step}: {err}", flush=True)
+        return None
 
     # ---------- Open WebUI hooks ----------
     async def inlet(
@@ -318,7 +390,9 @@ class Filter:
                 return body
 
             recall_started = time.monotonic()
-            memories = self._recall(query)
+            memories = await self._recall_off_loop(query)  # None = recall failed
+            failed = memories is None
+            memories = memories or []
             if self.valves.SHOW_TIMING:
                 seconds = time.monotonic() - recall_started
                 key = _timer_key(__metadata__)
@@ -328,7 +402,7 @@ class Filter:
                     _TIMERS[key] = (started, seconds)
                 n = len(memories)
                 found = f"{n} {'memory' if n == 1 else 'memories'} recalled" if n else "no memories"
-                line = "⚠ memory unavailable" if self._recall_failed and not n else f"🧠 {found}"
+                line = "⚠ memory unavailable" if failed else f"🧠 {found}"
                 await self._status(__event_emitter__, f"{line} · {seconds:.1f} s")
             if not memories:
                 return body
@@ -355,7 +429,7 @@ class Filter:
             body["messages"] = messages
             self._log(f"injected {len(memories)} memories")
         except Exception as e:
-            self._log("inlet error:", e)
+            self._log("inlet error:", type(e).__name__)
         return body
 
     async def outlet(
