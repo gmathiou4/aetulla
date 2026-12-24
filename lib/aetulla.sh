@@ -44,6 +44,7 @@ source "$AET_ROOT/lib/profiles.sh"
 # litellm is CORE exactly when the user has opted in by setting LITELLM_MASTER_KEY in .env. The aliases in litellm/config.yaml name models setup.sh does not install, so without
 # the opt-in the gateway must neither be started by `aetulla up` nor required by health/rollback; with it, it is part of the stack like any other service. Listed BEFORE mem0.
 # n8n is CORE exactly when its profile is on (lib/profiles.sh); otherwise it is never named to compose, so never started.
+# The browser pair (playwright, web-extractor) is CORE and built exactly when COMPOSE_PROFILES lists playwright.
 set_services() {
     CORE_SERVICES=(mem0_store ollama-keepalive)
     VERSIONED_SERVICES=(open-webui mem0_store ollama-keepalive)
@@ -53,12 +54,16 @@ set_services() {
     else
         OPTIONAL_SERVICES=(litellm)
     fi
-    CORE_SERVICES+=(playwright web-extractor mem0 open-webui)
+    LOCAL_BUILDS=(mem0)                                   # images built here from this repo
+    BROWSER_ON=0
+    if in_profiles "$AET_ROOT/.env" playwright; then
+        BROWSER_ON=1; CORE_SERVICES+=(playwright web-extractor); LOCAL_BUILDS+=(web-extractor playwright)
+    fi
+    CORE_SERVICES+=(mem0 open-webui)
     N8N_ON=0
     if n8n_enabled "$AET_ROOT/.env" "$AET_PROJECT"; then N8N_ON=1; CORE_SERVICES+=(n8n); VERSIONED_SERVICES+=(n8n); fi
 }
 set_services
-LOCAL_BUILDS=(mem0 web-extractor playwright)                      # image built here from this repo
 
 if [[ -t 1 ]]; then C_R=$'\033[0;31m'; C_G=$'\033[0;32m'; C_Y=$'\033[1;33m'; C_0=$'\033[0m'; else C_R=; C_G=; C_Y=; C_0=; fi
 ok()   { echo "${C_G}✓${C_0} $*"; }
@@ -90,7 +95,7 @@ latest_backup() { find "$AET_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name 
 # --- version bookkeeping: the compose file is the source of truth --------------
 # Resolved compose model as JSON. Only ever piped into extractors; it contains secrets.
 # --profile replaces COMPOSE_PROFILES, so every optional profile is listed here. This only lists services, it starts nothing.
-cfg_json() { dc --profile voice --profile n8n config --format json 2>/dev/null; }
+cfg_json() { dc --profile voice --profile playwright --profile n8n config --format json 2>/dev/null; }
 compose_image() { # compose_image SERVICE -> image reference the tree wants
     cfg_json | S="$1" python3 -I -c 'import json,os,sys;print(json.load(sys.stdin)["services"][os.environ["S"]].get("image",""))'
 }
@@ -133,6 +138,7 @@ versions_match_running() { # 0 if every core container runs the images/versions 
     for c in "${VERSIONED_SERVICES[@]}"; do
         [[ "$(ctr_image "$c")" == "$(compose_image "$c")" ]] || return 1
     done
+    (( BROWSER_ON )) || return 0
     want=$(cfg_json | pins_from_json | cut -d' ' -f1)
     for c in playwright web-extractor; do [[ "$(ctr_pw_version "$c")" == "$want" ]] || return 1; done
 }
@@ -237,7 +243,7 @@ drop_backup_images() { # drop_backup_images BK : before a pruned backup is delet
     if [[ -f "$1/image-tags" ]]; then
         while read -r t; do docker image rm "$t" >/dev/null 2>&1 || warn "could not remove image tag $t"; done < "$1/image-tags"
     fi
-    for s in "${LOCAL_BUILDS[@]}"; do docker image rm "aetulla-rollback/$s:$(basename "$1")" >/dev/null 2>&1; done   # tags of earlier releases
+    for s in mem0 web-extractor playwright; do docker image rm "aetulla-rollback/$s:$(basename "$1")" >/dev/null 2>&1; done   # tags of earlier releases
     return 0
 }
 local_images_usable() { # local_images_usable BK : refuse BEFORE anything is stopped
@@ -800,8 +806,10 @@ health_all() { # sets FAILED
     ! qd_auth_declared || wait_for qdrant-auth 15 hc_qdrant_auth
     wait_for mem0             90  http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" MEM0_PORT 8765)/docs"
     ! qd_auth_declared || wait_for mem0-secure 30 hc_mem0_secure
-    wait_for playwright       60  hc_playwright
-    wait_for web-extractor    60  hc_extractor
+    if (( BROWSER_ON )); then
+        wait_for playwright       60  hc_playwright
+        wait_for web-extractor    60  hc_extractor
+    fi
     wait_for ollama-keepalive 20  is_running ollama-keepalive
     [[ " ${CORE_SERVICES[*]} " == *" litellm "* ]] && wait_for litellm 60 hc_litellm
     wait_for open-webui      240  hc_openwebui
@@ -1072,6 +1080,26 @@ n8n_reconcile() {
         dc --profile n8n rm -sf n8n >/dev/null 2>&1 || die "could not stop the disabled n8n"
     fi
 }
+browser_reconcile() { # off: remove the containers (they hold no data); the images stay
+    (( ! BROWSER_ON )) || return 0
+    [[ -n "$(dc --profile playwright ps -aq playwright web-extractor 2>/dev/null)" ]] || return 0
+    info "playwright and web-extractor are off: removing their containers"
+    dc --profile playwright rm -sf playwright web-extractor >/dev/null 2>&1 || warn "could not remove playwright / web-extractor"
+}
+browser_refresh() { # the image tags stay the same when PLAYWRIGHT_VERSION moves, and `up` only builds a missing image
+    local want s img have
+    want=$(cfg_json | pins_from_json 2>/dev/null | cut -d' ' -f1) || want=
+    [[ -n $want ]] || { warn "cannot read the Playwright version: page extractor images not checked"; return 0; }
+    for s in playwright web-extractor; do
+        img=$(local_image_name "$s")
+        have=$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$img" 2>/dev/null) || continue   # not built: up builds it
+        have=$(sed -n 's/^PLAYWRIGHT_VERSION=//p' <<< "$have")
+        [[ $have == "$want" ]] && continue
+        info "$s: building it for Playwright $want"
+        dc --profile playwright build -q "$s" >/dev/null ||
+            warn "could not rebuild $s for Playwright $want (needs internet): it still has ${have:-an unknown version}. Run bin/aetulla up again when online"
+    done
+}
 cmd_enable() {
     [[ $# -eq 1 && $1 == n8n ]] || die "usage: aetulla enable n8n"
     preflight_light
@@ -1116,10 +1144,13 @@ cmd_up() {
             if [[ $s == n8n ]] && (( ! N8N_ON )); then info "n8n: disabled — not recreated"; else svcs+=("$s"); fi
         done
         (( ${#svcs[@]} )) || return 0                  # an empty list would recreate EVERY service
+        [[ " ${svcs[*]} " != *" playwright "* && " ${svcs[*]} " != *" web-extractor "* ]] || browser_refresh
         dc up -d --force-recreate --no-deps "${svcs[@]}"
     else
         capture_filter_state      # a running WebUI: before it can be recreated
+        browser_reconcile
         local_auth_prepare
+        (( ! BROWSER_ON )) || browser_refresh
         dc up -d "${CORE_SERVICES[@]}" && capture_filter_state && local_auth_filter && dc ps
     fi
 }
@@ -1186,6 +1217,7 @@ cmd_status() {
         printf '  %-18s %-8s %s\n' "$c" "$run" "$shown$([[ -n "$want" && "$have" != "$want" && "$c" != playwright ]] && echo "  (pinned $(tag_of "$want"))")"
     done
     (( N8N_ON )) || printf '  %-18s %s\n' n8n "disabled (optional)"
+    (( BROWSER_ON )) || printf '  %-18s %s\n' web-extractor "disabled (optional)"
     for c in "${OPTIONAL_SERVICES[@]}"; do   # optional: shown only when installed, never part of the health verdict
         docker inspect "$(cn "$c")" >/dev/null 2>&1 || continue
         printf '  %-18s %-8s %s\n' "$c" "$(is_running "$c" && echo running || echo stopped)" "$(tag_of "$(ctr_image "$c")") (optional)"
@@ -1244,6 +1276,7 @@ cmd_update() {
     python3 -I "$AET_ROOT/lib/keys.py" --check "$AET_ROOT/.env" || exit 1
     n8n_reconcile
     capture_filter_state
+    browser_reconcile
     local_auth_prepare
     if (( AUTH_CHANGED )); then
         dc up -d --no-deps mem0_store mem0 open-webui >/dev/null || die "could not recreate the memory services — run bin/aetulla up"
@@ -1305,7 +1338,7 @@ update_apply_pins() {
         [[ -n "$target_ref" ]] && git -C "$AET_ROOT" checkout --quiet "$(env_get "$bk/meta.env" PREV_GIT_REF)"
         return 1
     fi
-    dc build -q mem0 web-extractor playwright >/dev/null 2>&1 || { bad "image build failed"; do_rollback "$bk"; return 1; }
+    dc build -q "${LOCAL_BUILDS[@]}" >/dev/null 2>&1 || { bad "image build failed"; do_rollback "$bk"; return 1; }
     local owui_new=0
     [[ "$(ctr_image open-webui)" == "$(compose_image open-webui)" ]] || { owui_new=1; chat_baseline; }
     dc up -d "${CORE_SERVICES[@]}" >/dev/null 2>&1 || { bad "compose up failed"; do_rollback "$bk"; return 1; }
@@ -1330,8 +1363,10 @@ update_apply_pins() {
         prev=$(grep -A1 "^  $name:" "$bk/images.prev.yml" | sed -n 's/^    image: //p')
         printf '  %-18s %s -> %s\n' "$name" "$(tag_of "${prev:-none}")" "$(tag_of "$(ctr_image "$name")")"
     done
-    prev=$(sed -n 's|^    image: mcr.microsoft.com/playwright:v\([0-9.]*\)-noble$|\1|p' "$bk/images.prev.yml")
-    printf '  %-18s %s -> %s\n' playwright "${prev:-$(env_get "$bk/meta.env" PREV_PLAYWRIGHT unknown)}" "$(ctr_pw_version playwright)"
+    if (( BROWSER_ON )); then
+        prev=$(sed -n 's|^    image: mcr.microsoft.com/playwright:v\([0-9.]*\)-noble$|\1|p' "$bk/images.prev.yml")
+        printf '  %-18s %s -> %s\n' playwright "${prev:-$(env_get "$bk/meta.env" PREV_PLAYWRIGHT unknown)}" "$(ctr_pw_version playwright)"
+    fi
     if [[ "$GIT_MODE" == dev ]]; then echo "  git: skipped ($GIT_REASON)"; fi
     if [[ -n "${N8N_RESET:-}" ]]; then warn "n8n was reset (migration failed): $N8N_RESET"; fi
     echo "  backup: $bk"

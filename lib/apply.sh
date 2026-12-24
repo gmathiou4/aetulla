@@ -533,9 +533,10 @@ update_apply_latest() {
         want_py=${T_PY:-$old_py}
         # shellcheck disable=SC2046,SC2086  # PY_DEPENDENTS is a space-separated list on purpose
         stale_py=" $(stale_dependents "$want_py" $PY_DEPENDENTS | tr '\n' ' ')"
-        if [[ -n $T_PW && $T_PW != "$c_pw" ]]; then pw_chg=1; fi
+        if (( BROWSER_ON )) && [[ -n $T_PW && $T_PW != "$c_pw" ]]; then pw_chg=1; fi
         if [[ -n $T_PY && $T_PY != "$old_py" ]]; then py_chg=1; fi
         if (( pw_chg || py_chg )) || [[ $stale_py == *" web-extractor "* ]]; then need_web=1; fi
+        (( BROWSER_ON )) || need_web=0
         if docker image inspect "$(local_image_name tts)" >/dev/null 2>&1 && { (( py_chg )) || [[ $stale_py == *" tts "* ]]; }; then need_tts=1; extra=tts; fi
         svcs="web-extractor"; (( pw_chg )) && svcs="playwright web-extractor"
         olab=""; nlab=""
@@ -544,10 +545,14 @@ update_apply_latest() {
         if [[ -z $olab ]]; then olab="older base"; nlab="py $(disp "$want_py")"; fi
         name="web-extractor"; (( pw_chg )) && name="playwright+web-extractor"; (( need_tts )) && name="$name+tts"
         kv="PLAYWRIGHT_VERSION=${T_PW:-$c_pw} PY_BASE_DIGEST=$want_py"
+        (( BROWSER_ON )) || kv="PY_BASE_DIGEST=$want_py"
         if (( need_web )); then
             apply_component "$name" "$svcs" build "$kv" "$olab" "$nlab" "" "$extra" playwright
         elif (( need_tts )); then
             apply_component tts tts build-only "$kv" "$olab" "$nlab"
+        elif (( py_chg )); then      # nothing here uses it now: record it for the next build
+            lock_set PY_BASE_DIGEST "$want_py"; persist_lock
+            res_add "python base" "$(disp "$old_py")" "$(disp "$T_PY")" updated "recorded only"
         fi
     fi
     # 3 stt: own base (CUDA), build only (the voice profile is never started here)
@@ -559,7 +564,9 @@ update_apply_latest() {
     # 4b LiteLLM gateway (OPTIONAL: only while its container runs)
     apply_litellm_if_installed "$c_ll" "$d_ll"
     # 5 Open WebUI: pre-check + REQUIRED filter-recall; failure restores its image AND its DB
-    want open-webui && [[ -n $T_OWUI && $T_OWUI != "$c_owui" ]] && apply_component open-webui open-webui pull "OPENWEBUI_VERSION=$T_OWUI" "$c_owui" "$T_OWUI" pre_open_webui
+    local kv_owui="OPENWEBUI_VERSION=$T_OWUI"      # pair off: its Playwright version still follows Open WebUI
+    if (( ! BROWSER_ON )) && [[ -n $T_PW ]]; then kv_owui="$kv_owui PLAYWRIGHT_VERSION=$T_PW"; fi
+    want open-webui && [[ -n $T_OWUI && $T_OWUI != "$c_owui" ]] && apply_component open-webui open-webui pull "$kv_owui" "$c_owui" "$T_OWUI" pre_open_webui
     # 6 mem0 (rebuild from newest upstream base + patch-source check)
     want mem0 && [[ -n $T_MEM0 && $T_MEM0 != "$old_mem0" ]] && apply_component mem0 mem0 build "MEM0_BASE_DIGEST=$T_MEM0" "$(disp "$old_mem0")" "$(disp "$T_MEM0")" pre_mem0
     # 7 Ollama binary (opt-in)

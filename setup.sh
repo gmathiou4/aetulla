@@ -356,7 +356,12 @@ bash installer/pull_models.sh
 echo ""
 echo "=== [4/6] Bringing stack up ==="
 # Named services only (never a bare `up`); the LiteLLM gateway is started only if a key was configured.
-services=(mem0_store ollama-keepalive playwright web-extractor mem0 open-webui)
+services=(mem0_store ollama-keepalive mem0 open-webui)
+if in_profiles .env playwright; then services+=(playwright web-extractor)
+else   # containers left by an earlier release; with none to remove this succeeds
+    docker compose --profile playwright rm -sf playwright web-extractor >/dev/null 2>&1 \
+        || warn "could not remove the playwright / web-extractor containers: run bin/aetulla up to retry"
+fi
 if [[ $N8N_ON == 1 ]]; then services+=(n8n); fi
 if [[ -n "${LITELLM_MASTER_KEY:-}" ]]; then services+=(litellm); fi
 mkdir -p "${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}"     # else Docker creates the bind mount owned by root

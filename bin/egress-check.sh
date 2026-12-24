@@ -6,7 +6,7 @@
 #   2. start a tcpdump container on the Docker VM's host network (container traffic is NOT visible from WSL)
 #   3. force-recreate the running stack UNDER capture (startup telemetry is the part that matters)
 #   4. generate traffic every ~5 min: a chat that creates a memory + a recall question (narrow API key), an n8n page GET,
-#      and a browser load of Open WebUI and n8n through the stack's own playwright service
+#      and a browser load through the stack's playwright service (if off: started for this check only; first time needs internet)
 #   5. stop the capture; attribute every DNS query and SYN to its source container (docker network inspect, taken after the recreate);
 #      classify only container-sourced traffic (telemetry / update-check / model-download / infra / other). Traffic that comes from
 #      Docker Desktop itself is listed as "host (out of scope)" and never affects the exit code. A flow that sits in a docker subnet
@@ -47,6 +47,7 @@ N8N_PORT=$(env_get N8N_PORT 5678)
 source "$ROOT/lib/profiles.sh"
 PROJECT=${COMPOSE_PROJECT_NAME:-$(env_get COMPOSE_PROJECT_NAME "$(basename "$ROOT" | tr '[:upper:]' '[:lower:]')")}
 N8N_ON=0; if n8n_enabled "$ROOT/.env" "$PROJECT"; then N8N_ON=1; fi
+BROWSER_ON=0; if in_profiles "$ROOT/.env" playwright; then BROWSER_ON=1; fi; BROWSER_TEMP=0
 MEM0_PORT=$(env_get MEM0_PORT 8765)
 QDRANT_PORT=$(env_get QDRANT_HTTP_PORT 6333)
 COLLECTION=$(env_get QDRANT_COLLECTION openmemory_default)
@@ -54,6 +55,10 @@ MEM0_USER=$(env_get MEM0_USER_ID default_user)
 WORK=$(mktemp -d); TOKEN="egresscheck$(date +%s)"
 
 cleanup() {
+    if (( BROWSER_TEMP )); then
+        docker compose --profile playwright rm -sf playwright web-extractor >/dev/null 2>&1 ||
+            echo "! could not remove the temporary playwright / web-extractor containers: run bin/aetulla up" >&2
+    fi
     docker rm -f "$CAP" >/dev/null 2>&1 || true
     docker volume rm -f "$CAPVOL" >/dev/null 2>&1 || true
     rm -rf "$WORK"
@@ -69,11 +74,18 @@ tail -n1 "$WORK/backup.log"
 docker image inspect "$NETSHOOT" >/dev/null 2>&1 || { say "pulling $NETSHOOT"; docker pull -q "$NETSHOOT" >/dev/null; }
 
 # ---- services to recreate: the running ones, never the GPU voice profile ---------------------------------------------------
-SKIP='stt|tts'
+SKIP='stt|tts|playwright|web-extractor'
 if (( ! N8N_ON )); then SKIP="$SKIP|n8n"; say "n8n: disabled — not started, not exercised"; fi
 SERVICES=()   # read loop, not mapfile: macOS ships bash 3.2
 while IFS= read -r s; do SERVICES+=("$s"); done < <(docker compose ps --services --filter status=running | grep -vxE "$SKIP" || true)
 [[ ${#SERVICES[@]} -gt 0 ]] || die "no stack is running (start it with bin/aetulla up)"
+(( BROWSER_ON )) || BROWSER_TEMP=1
+if [[ -z $(docker compose --profile playwright ps -q --status running web-extractor) ]]; then
+    say "starting playwright and web-extractor for this check (the first time this needs internet)"
+    bin/aetulla up --recreate playwright web-extractor >"$WORK/browser.log" 2>&1 ||
+        { cat "$WORK/browser.log" >&2; die "browser part NOT checked: playwright / web-extractor could not be built or started"; }
+fi
+SERVICES+=(playwright web-extractor)
 
 # ---- 1. capture -------------------------------------------------------------------------------------------------------------
 say "starting capture (host network of the Docker VM)"
@@ -134,7 +146,7 @@ raise SystemExit(0 if code == 200 and text.strip() else 1)
 PY
 }
 browser() { # the stack's own playwright service, driven from the web-extractor container (it has the matching client): no new dependency
-    local cid; cid=$(docker compose ps -q web-extractor)
+    local cid; cid=$(docker compose --profile playwright ps -q web-extractor)
     [[ -n $cid ]] || { echo "BROWSER: web-extractor not running"; return 1; }
     local urls=("http://open-webui:8080"); if (( N8N_ON )); then urls+=("http://n8n:5678"); fi
     docker exec -i "$cid" python3 - "${urls[@]}" <<'PY'

@@ -225,6 +225,14 @@ after an update (`bin/aetulla up`). While n8n is disabled, `update`,
 `backup all` and `rollback` leave its data alone; `bin/aetulla backup n8n`
 still copies it.
 
+## Page extractor (optional)
+
+The page extractor is off by default. To turn it on, set
+`COMPOSE_PROFILES=playwright` in `.env` (comma-separated with other profiles)
+and run `bin/aetulla up`. The first start needs internet to build the images.
+To switch it off, remove `playwright` from that setting and run
+`bin/aetulla up` again. Open WebUI is not connected to it.
+
 ## Port map
 
 | Service    | Host address (default)           | Purpose                                      |
@@ -306,7 +314,7 @@ These steps confirm it.
    docker compose ps
    bin/aetulla status
    ```
-   Expect 6 services (7 with n8n enabled, one more with the LiteLLM gateway), with `open-webui` and `mem0` showing `(healthy)`.
+   Expect 4 services (one more with n8n, one more with the LiteLLM gateway, two more with the page extractor), with `open-webui` and `mem0` showing `(healthy)`.
    `status` also runs the health checks and the chat probe (see
    [Updating](#updating)).
 
@@ -384,12 +392,14 @@ models except the embedding model (skip that with `--no-models`). An update:
    secrets and memories, so treat that folder as private.
 2. **Applies** the new versions. `latest` goes one component at a time, with
    Qdrant last.
-3. **Checks health**: every service, the Playwright version match, the Mem0
-   filter and a vector search.
+3. **Checks health**: every service that is on, the Mem0 filter and a vector
+   search; the Playwright version match is checked only with the page extractor on.
 4. **Rolls back automatically** if a health check fails: `latest` restores the
    failed component, `locked` restores the whole stack. If only n8n fails under
    `locked`, it is restarted on an empty volume and the old data is kept in a
    separate Docker volume.
+
+After an update from v0.0.1, run `bin/aetulla up` once to remove the two old page extractor containers.
 
 `bin/aetulla rollback` restores the newest update backup by hand, including
 its data: anything written since that backup is lost. It first checks the backup
@@ -712,6 +722,8 @@ page and browser load when n8n is enabled), then prints every DNS name and outbo
 Exit code 0 means zero telemetry, zero update checks and nothing unexplained; 1 means findings; 2 means the check could not run.
 It deletes the test memory it creates. It runs with the bash 3.2 that ships with macOS.
 
+The check starts the page extractor temporarily if it is off; the first time may need internet.
+
 ## Troubleshooting
 
 **`docker compose logs mem0` shows `AttributeError: 'Completions' object has no
@@ -737,7 +749,8 @@ docker compose exec open-webui getent hosts host.docker.internal
 docker compose exec open-webui python3 -c "import urllib.request; print(urllib.request.urlopen('http://mem0:8765/api/v1/config/mem0/llm', timeout=5).read())"
 ```
 
-**Web search / page extraction returns `428 Precondition Required`.** The
+**Web search / page extraction returns `428 Precondition Required`.** This
+applies only with the page extractor on. The
 `playwright` container's version must exactly match the version
 bundled inside Open WebUI (currently `1.60.0`). Never bump one
 without checking the other; `bin/aetulla update` checks this for you.

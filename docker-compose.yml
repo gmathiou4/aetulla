@@ -132,6 +132,7 @@ services:
       dockerfile: Dockerfile
       args:
         PLAYWRIGHT_VERSION: *playwright_version
+    profiles: ["playwright", "voice"]   # voice: the v0.0.1 updater reads this file with --profile voice only
     image: ${AETULLA_CTR_PREFIX:-}aetulla-playwright:local
     container_name: ${AETULLA_CTR_PREFIX:-}playwright
     restart: unless-stopped
@@ -146,6 +147,9 @@ services:
       args:
         PLAYWRIGHT_VERSION: *playwright_version
         PY_BASE_DIGEST: ${PY_BASE_DIGEST:-sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016}
+    profiles: ["playwright", "voice"]   # voice: the v0.0.1 updater reads this file with --profile voice only
+    # new tag whenever web-extractor/ changes: compose then builds it and replaces the old container
+    image: ${AETULLA_CTR_PREFIX:-}aetulla-web-extractor:2
     container_name: ${AETULLA_CTR_PREFIX:-}web-extractor
     restart: unless-stopped
     environment:
@@ -279,8 +283,6 @@ services:
       - "host.docker.internal:host-gateway"
     depends_on:
       - ollama-keepalive
-      - playwright
-      - web-extractor
       - mem0
 
   # ─────────────────────────────────────────────────────────────
