@@ -375,7 +375,9 @@ backup_create() { # sets BK; writes meta.env, manifest.json, DB copies, files tg
       echo "QDRANT_COLLECTION=$coll"; echo "PREV_QDRANT_IMAGE=$(ctr_image mem0_store)"; echo "PREV_PLAYWRIGHT=$(ctr_pw_version playwright)"; } > "$BK/meta.env"
     cp -p "$AET_ROOT/.env" "$BK/.env.bak"; chmod 600 "$BK/.env.bak"   # never in the repo root
     # keep the images local builds were running, so rollback needs no rebuild/network
-    backup_local_images "$BK" || { drop_backup_images "$BK"; mv "$BK" "$AET_BACKUP_ROOT/failed-$(basename "$BK")"; return 1; }
+    # the lock that belongs to these images; releases before Y-151 also read the .src file
+    { cp "$(eff_lock)" "$BK/versions.prev.lock" && eff_lock > "$BK/versions.prev.lock.src" && backup_local_images "$BK"; } ||
+        { drop_backup_images "$BK"; mv "$BK" "$AET_BACKUP_ROOT/failed-$(basename "$BK")"; return 1; }
     snapshot_images "$BK/images.prev.yml"
     # retention: newest N survive (portable: no GNU head -n -N)
     find "$AET_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort -r | tail -n +$((AET_BACKUP_KEEP + 1)) | while read -r old; do drop_backup_images "$old"; rm -rf "$old"; done
@@ -483,6 +485,19 @@ restore_local_images() { # restore_local_images BK
         docker tag "$id" "$img" || { bad "could not retag the $s image as $img"; rc=1; }
     done < "$1/local-images.env"
     return $rc
+}
+restore_lock() { # restore_lock BK : the next `up` must start the versions that belong to the restored data
+    local prev="$1/versions.prev.lock"
+    if [[ -f "$prev" ]]; then
+        if [[ "$(cat "$prev")" == "$(cat "$AET_LOCK_COMMITTED")" ]]; then
+            rm -f "$AET_LOCK_RESOLVED" || return 1        # versions.lock already says the same
+        else
+            mkdir -p "$AET_STATE" && cp "$prev" "$AET_LOCK_RESOLVED.tmp" && chmod 600 "$AET_LOCK_RESOLVED.tmp" &&
+                mv "$AET_LOCK_RESOLVED.tmp" "$AET_LOCK_RESOLVED" || return 1
+        fi
+    fi
+    use_effective_lock
+    hw_bump "$(eff_lock)" reset      # the DBs were restored too: the high-water mark follows the restored lock
 }
 restore_data() { # restore_data BK  (stack must be stopped). Hard gate: logical hash == manifest BEFORE start.
     local bk=$1 helper mounts=()
@@ -970,6 +985,9 @@ do_rollback() { # do_rollback BK
     fi
     restore_local_images "$bk" ||
         { AET_OVERRIDES=(); bad "image restore FAILED — stack left stopped. Retry: bin/aetulla rollback $bk"; return 1; }
+    # before the start and the checks: if those fail, the lock must already match the restored data
+    restore_lock "$bk" ||
+        { AET_OVERRIDES=(); bad "lock restore FAILED — stack left stopped (do not run 'aetulla up'). Retry: bin/aetulla rollback $bk"; return 1; }
     # Backups of a legacy install carry the registry Playwright image, whose version lived in an
     # `npx -y playwright@X` run command: restore that command too (one-time migration shim).
     pw=$(sed -n 's|^    image: mcr.microsoft.com/playwright:v\([0-9.]*\)-noble$|\1|p' "$bk/images.prev.yml")
@@ -1250,13 +1268,8 @@ cmd_rollback() {
     local rc=0
     do_rollback "$bk" || rc=$?
     [[ $rc -ne 2 ]] || exit 1        # refused: the message is above, nothing was touched
-    if [[ $rc -eq 0 ]]; then
-        if [[ -f "$bk/versions.prev.lock" ]]; then
-            if [[ "$(basename "$(cat "$bk/versions.prev.lock.src" 2>/dev/null)")" == resolved.lock ]]; then cp "$bk/versions.prev.lock" "$AET_LOCK_RESOLVED"; else rm -f "$AET_LOCK_RESOLVED"; fi
-        fi
-        hw_bump "$(eff_lock)" reset      # the DBs were restored too: the high-water mark follows the restored lock
-        ok "rolled back to $(basename "$bk")"
-    else die "rollback did not finish cleanly"; fi
+    [[ $rc -eq 0 ]] || die "rollback did not finish cleanly"
+    ok "rolled back to $(basename "$bk")"
 }
 
 cmd_update() {

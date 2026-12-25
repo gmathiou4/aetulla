@@ -48,6 +48,7 @@ persist_lock() {
 # after the old data was restored. AET_HW_UNDO = "KEY=old ..." for the component in flight.
 AET_HW_UNDO=""
 AET_INFLIGHT=""
+AET_BUILDING=""     # services whose image names a running build may have moved
 hw_raise() { # hw_raise "K=new ..."
     local p k old; AET_HW_UNDO=""
     for p in $1; do
@@ -65,6 +66,8 @@ on_interrupt() { # on_interrupt SIGNAL
     if [[ -n "$AET_INFLIGHT" ]]; then
         warn "$AET_INFLIGHT may be half-updated and its data migrated: re-run 'aetulla update', or 'aetulla rollback' (${BK:-latest backup})"
     fi
+    [[ -z "$AET_BUILDING" ]] || restore_images "interrupted build" "$AET_BUILDING" ||
+        warn "do not run 'aetulla up': run 'aetulla rollback $BK'"
     exit 130
 }
 
@@ -249,8 +252,19 @@ save_ctr_logs() { # save_ctr_logs SVC...
         fi
     done
 }
+restore_images() { # restore_images NAME "svc ..." : the image names point at the backed-up images again; tries all of them
+    local s id rc=0
+    for s in $2; do   # locally built images come back from the tag backup_create made
+        id=$(sed -n "s/^$s=//p" "$BK/local-images.env" 2>/dev/null)
+        [[ -z "$id" ]] || docker tag "$id" "$(local_image_name "$s")" || { bad "$1: could not restore the previous $s image — backup $BK"; rc=1; }
+    done
+    for s in $AET_EXTRA_RESTORE; do   # e.g. the old tts image
+        docker tag "${s#*=}" "$(local_image_name "${s%%=*}")" || { bad "$1: could not restore the previous ${s%%=*} image — backup $BK"; rc=1; }
+    done
+    return $rc
+}
 rollback_component() { # rollback_component NAME "svc ..." "K=old ..."
-    local name=$1 svcs=$2 oldkv=$3 s id only=""
+    local name=$1 svcs=$2 oldkv=$3 only=""
     warn "$name: health failed (${FAILED[*]}) — rolling this component back"
     revert_lock "$oldkv"
     # shellcheck disable=SC2086  # $svcs is a deliberate space-separated list of service names
@@ -262,14 +276,7 @@ rollback_component() { # rollback_component NAME "svc ..." "K=old ..."
         RESTORE_ONLY=$only restore_data "$BK" >>"$AET_LOG" 2>&1 || { bad "$name: data restore FAILED — left stopped, backup $BK"; return 1; }
     fi
     hw_undo                # data is back (or the component has none): the mark follows it
-    for s in $svcs; do   # locally built images come back from the tag backup_create made
-        id=$(sed -n "s/^$s=//p" "$BK/local-images.env" 2>/dev/null)
-        [[ -z "$id" ]] || docker tag "$id" "$(local_image_name "$s")" || { bad "$name: could not restore the previous $s image — left stopped, backup $BK"; return 1; }
-    done
-    # shellcheck disable=SC2086
-    for s in $AET_EXTRA_RESTORE; do   # e.g. the old tts image
-        docker tag "${s#*=}" "$(local_image_name "${s%%=*}")" || { bad "$name: could not restore the previous ${s%%=*} image — backup $BK"; return 1; }
-    done
+    restore_images "$name" "$svcs" || { bad "$name: left stopped"; return 1; }
     # shellcheck disable=SC2086
     dc up -d --no-deps --no-build --force-recreate $svcs >>"$AET_LOG" 2>&1 || { bad "$name: could not start previous version"; return 1; }
     local HEALTH_FORCE_FAIL=
@@ -291,6 +298,7 @@ apply_component() { # apply_component NAME "svc ..." pull|build|build-only "K=ne
     info "$name: $old -> $new"
     local rc
     # shellcheck disable=SC2086  # $svcs / $extra: space-separated service names, split on purpose
+    AET_BUILDING=$svcs
     case $mode in
         pull) run_retry dc pull -q $svcs ;;
         *)    run_retry dc --profile voice build -q $svcs $extra ;;
@@ -300,16 +308,25 @@ apply_component() { # apply_component NAME "svc ..." pull|build|build-only "K=ne
         if [[ $mode == pull ]]; then   # nothing was touched: skip this component, keep going
             bad "$name: skipped — pull failed ($LAST_ERR)"
             res_add "$name" "$old" "$new" skipped "pull failed ($LAST_ERR); nothing was changed"
-        else
-            bad "$name: build failed ($LAST_ERR) — unchanged"
-            res_add "$name" "$old" "$new" failed "build failed ($LAST_ERR); nothing was restarted"; AET_APPLY_FAILED=1
+            AET_BUILDING=""
+        else   # with several services, some names may already point at new images
+            local kept="nothing was restarted"
+            restore_images "$name" "$svcs" || kept="previous image NOT restored: do not run 'aetulla up', run 'aetulla rollback $BK'"
+            AET_BUILDING=""
+            bad "$name: build failed ($LAST_ERR) — $kept"
+            res_add "$name" "$old" "$new" failed "build failed ($LAST_ERR); $kept"; AET_APPLY_FAILED=1
         fi
         return 1
     fi
     if [[ -n "$pre" ]] && ! $pre; then
-        revert_lock "$oldkv"; res_add "$name" "$old" "$new" skipped "pre-check failed; current version kept"; AET_APPLY_FAILED=1; return 1
+        revert_lock "$oldkv"; AET_APPLY_FAILED=1
+        if restore_images "$name" "$svcs"; then res_add "$name" "$old" "$new" skipped "pre-check failed; current version kept"
+        else res_add "$name" "$old" "$new" failed "pre-check failed; previous image NOT restored: do not run 'aetulla up', run 'aetulla rollback $BK'"; fi
+        AET_BUILDING=""
+        return 1
     fi
-    if [[ $mode == build-only ]]; then ok "$name: image built (not started: voice profile stays off)"; persist_lock; res_add "$name" "$old" "$new" updated "built only"; return 0; fi
+    if [[ $mode == build-only ]]; then ok "$name: image built (not started: voice profile stays off)"; AET_BUILDING=""; persist_lock; res_add "$name" "$old" "$new" updated "built only"; return 0; fi
+    AET_BUILDING=""
     AET_INFLIGHT=$name; hw_raise "$kv"
     # shellcheck disable=SC2086
     dc up -d --no-deps $svcs >>"$AET_LOG" 2>&1 || { FAILED=(compose-up); rollback_component "$name" "$svcs" "$oldkv"; res_add "$name" "$old" "$new" "rolled back" "docker compose up failed (see log)"; AET_APPLY_FAILED=1; AET_INFLIGHT=""; return 1; }
@@ -511,7 +528,6 @@ update_apply_latest() {
     confirm "Proceed with: $what ?" || { echo "  aborted, nothing changed"; rm -f "$AET_WORK_LOCK"; return 1; }
     trap 'on_interrupt INT' INT; trap 'on_interrupt TERM' TERM
     backup_create || die "backup failed — nothing was changed"
-    cp "$(eff_lock)" "$BK/versions.prev.lock"; eff_lock > "$BK/versions.prev.lock.src"
     info ".env: $(env_merge)"
     local c_owui c_n8n c_curl c_pw c_q
     c_owui=$(cur_or "$(tag_of "$(ctr_image open-webui)")" "$(lock_val_eff OPENWEBUI_VERSION)")
