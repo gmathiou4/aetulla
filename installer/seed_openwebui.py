@@ -10,6 +10,7 @@ Usage: python3 seed_openwebui.py --db /path/to/webui.db --llm-model qwen3:8b
 """
 import argparse
 import json
+import re
 import sqlite3
 import sys
 import time
@@ -30,6 +31,15 @@ def load_fixture(name: str) -> dict:
         return json.load(f)
 
 
+def header_meta(content: str) -> dict:
+    """Open WebUI's `meta` of a function, read from the header of its code."""
+    header = content.split('"""', 2)[1]
+    manifest = dict(re.findall(r"^(\w+):[ \t]*(.*?)[ \t]*$", header, re.M))
+    # the header uses a folded block (`>`): its first line is the summary, the rest is the changelog
+    manifest["description"] = header.split("description: >\n", 1)[1].split("\n", 1)[0].strip()
+    return {"description": manifest["description"], "manifest": manifest}
+
+
 def seed_function(con: sqlite3.Connection, fixture: dict, valves: dict):
     now = int(time.time())
     con.execute(
@@ -45,7 +55,7 @@ def seed_function(con: sqlite3.Connection, fixture: dict, valves: dict):
             fixture["name"],
             fixture["type"],
             fixture["content"],
-            json.dumps(fixture.get("meta", {})),
+            json.dumps(header_meta(fixture["content"])),
             json.dumps(valves),
             now,
             now,

@@ -501,7 +501,7 @@ fi
 # VM and is not reachable at the `docker inspect`-reported path from the
 # host; docker cp + docker exec works identically on every backend.
 docker cp installer/seed_openwebui.py "${CTR}open-webui":/tmp/seed_openwebui.py
-docker cp installer/fixtures "${CTR}open-webui":/tmp/fixtures
+docker cp installer/fixtures/. "${CTR}open-webui":/tmp/fixtures   # "/.": a second run replaces the files instead of nesting a folder
 # Pass the resolved config through as the seeded Filter's Valve overrides
 # (see seed_openwebui.py) — without this, the wizard's namespace question
 # and any .env customization of QDRANT_COLLECTION/EMBED_MODEL would have no
