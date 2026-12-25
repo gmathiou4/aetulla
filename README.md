@@ -848,6 +848,60 @@ failed or not tested.
    chat with **Aetulla (Memory)**, and run `bin/aetulla owui bootstrap` in each
    folder. All must work.
 
+### Automatic test on a throwaway install
+
+`bin/install-check.py REF` installs one commit of this clone (a tag, branch or
+commit) next to your own stack, checks it and removes it again. It does not
+replace the steps above: it uses no browser and does not disconnect the network.
+
+```bash
+bin/install-check.py HEAD
+bin/install-check.py HEAD --project my-check --port-base 24000
+bin/install-check.py --remove-leftovers --project my-check
+```
+
+- `--project NAME` is the Compose project name of the throwaway install
+  (default `aetulla-check`). It works in the folder `~/.NAME`.
+- `--port-base N` is the first of eight ports in a row (default `23000`).
+- `--remove-leftovers` removes what an earlier run of that project could not
+  remove. It needs no `REF`, and does nothing while that run is still active.
+
+**Before it starts** it refuses, and says why, if its ports, folder, container,
+volume, network or image names are in use, if `git`, `docker` or `ollama` is
+missing, or if Docker does not answer.
+
+**Ollama and models.** It uses the same Ollama as your own stack, so chats may
+be slow while it runs, and it refuses to start during a voice or code job. The
+chat and embedding models of `REF` must already be pulled: the model download is
+not tested.
+
+**What it checks**, each with a pass or fail line and a reason:
+
+- `setup`: `setup.sh` exits 0 and reports `Setup complete`.
+- `status`: `bin/aetulla status` passes in the throwaway install. The line says
+  if chat was not verified.
+- `sign-in`: the account that setup shows signs in as admin.
+- `memory`: a new memory is stored and found again by a question.
+- `second setup`: running `setup.sh` again keeps a Mem0 filter that was changed
+  and switched off.
+- `credentials`: the read-only Qdrant key can read and cannot write, and reading
+  without a key is refused.
+- `other containers unchanged`: the containers outside the throwaway project are
+  the same, with the same start times. Do not start or restart containers while
+  it runs.
+- `cleanup`: what the run made was removed.
+
+It removes its containers, volumes, networks, folder and the service images that
+were not there before, also after a failure or Ctrl+C. The Docker build cache
+stays. If something it made cannot be removed, it keeps the folder and prints
+the command to run. A downloaded image that cannot be removed stays and is named
+in the report.
+
+**Report.** The report is saved as `report.txt`, next to the setup logs
+`setup.log` and `setup-again.log` (second run), in a new
+`aetulla-install-check-…` folder in your temporary folder. The path is printed at
+the end. Exit code 0 means everything passed.
+
 ## Third-party components
 
 These are downloaded when you install or run Aetulla. They are not part of this
