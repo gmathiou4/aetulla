@@ -124,7 +124,7 @@ check_settings() {
     for k in $SETTING_KEYS COMPOSE_PROFILES; do
         if [[ $FROM_ENV == *" $k "* ]]; then v=${!k}; src="the environment"
         else
-            v=$(unquote "$(prev "$k")"); src=".env"
+            v=$(env_get .env "$k"); src=".env"
             if [[ -n "${!k:-}" && ${!k} != "$v" ]]; then v=${!k}; src="setup's derived value"; fi
         fi
         [[ -n $v ]] || continue
@@ -147,8 +147,8 @@ echo ""
 
 # Identity of this instance. A re-run keeps what the existing .env had (changing it would hide the stored memories);
 # a first install takes "admin" (or the name in AETULLA_ADMIN_EMAIL) as memory namespace, and gets its own project name.
-prev() { [[ -f .env ]] && grep -m1 -E "^$1=" .env | cut -d= -f2- || true; }
-unquote() { local v=$1; v=${v#[\"\']}; v=${v%[\"\']}; printf '%s' "$v"; }
+# shellcheck disable=SC1091
+source lib/profiles.sh
 # the folder name, normalised the way compose does it (lowercase, only a-z 0-9 _ -, no leading - or _): "Aetulla.Test" -> aetullatest
 legacy_project=$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')
 [[ -n $legacy_project ]] || legacy_project=aetulla
@@ -166,8 +166,8 @@ if [[ -n "${QDRANT_COLLECTION:-}" ]] && ! safe_stored_name "$QDRANT_COLLECTION";
     fail "QDRANT_COLLECTION in the environment may hold only letters, digits, '.', '_' and '-'. Nothing was changed."
     exit 1
 fi
-stored_id=$(unquote "$(prev MEM0_USER_ID)")
-stored_collection=$(unquote "$(prev QDRANT_COLLECTION)")
+stored_id=$(env_get .env MEM0_USER_ID)
+stored_collection=$(env_get .env QDRANT_COLLECTION)
 BAD_ID=0; BAD_COLLECTION=0
 if [[ -n "$stored_id" ]] && ! safe_stored_name "$stored_id"; then BAD_ID=1; fi
 if [[ -n "$stored_collection" ]] && ! safe_stored_name "$stored_collection"; then BAD_COLLECTION=1; fi
@@ -232,16 +232,15 @@ if [[ $FIRST_INSTALL == 1 ]]; then
     AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-${COMPOSE_PROJECT_NAME}-}"
     QDRANT_COLLECTION="${QDRANT_COLLECTION:-openmemory_${MEM0_USER_ID}}"
 else
-    COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(unquote "$(prev COMPOSE_PROJECT_NAME)")}"   # a hand-quoted "x" is x
-    AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(unquote "$(prev AETULLA_CTR_PREFIX)")}"
+    COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(env_get .env COMPOSE_PROJECT_NAME)}"   # a hand-quoted "x" is x
+    AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(env_get .env AETULLA_CTR_PREFIX)}"
     # derived from the name: recomputed when either stored value was unusable
     if [[ $BAD_ID == 1 || $BAD_COLLECTION == 1 ]]; then stored_collection="openmemory_${MEM0_USER_ID}"; fi
     QDRANT_COLLECTION="${QDRANT_COLLECTION:-$stored_collection}"
 fi
 # n8n is optional (lib/profiles.sh). Decided BEFORE .env is rewritten; other profiles (voice) are carried over.
-source lib/profiles.sh
 project="${COMPOSE_PROJECT_NAME:-$legacy_project}"
-profiles=$(profile_join "$(env_value .env COMPOSE_PROFILES)" "${COMPOSE_PROFILES:-}")
+profiles=$(profile_join "$(env_get .env COMPOSE_PROFILES)" "${COMPOSE_PROFILES:-}")
 N8N_ON=0
 if n8n_in_profiles .env; then
     N8N_ON=1
@@ -261,7 +260,7 @@ if [[ -n "$profiles" ]] && ! valid_profiles "$profiles"; then
 fi
 check_settings late
 for k in $SETTING_KEYS; do
-    v="${!k:-$(unquote "$(prev "$k")")}"
+    v="${!k:-$(env_get .env "$k")}"
     if [[ -n "$v" ]]; then export "AET_SET_$k=$v"; fi
 done
 
@@ -274,7 +273,7 @@ echo ""
 echo "=== [2/6] Writing .env ==="
 # n8n encrypts saved credentials with this key and keeps it in its volume, so a re-run must reuse it.
 # Read it BEFORE .env.example replaces .env.
-N8N_KEY=$(prev N8N_ENCRYPTION_KEY)
+N8N_KEY=$(env_raw .env N8N_ENCRYPTION_KEY)
 # .env and its copies hold that key and other secrets: owner-only, set BEFORE anything is written to them.
 if [[ -f .env ]]; then
     chmod 600 .env

@@ -12,17 +12,12 @@
 #     Network is optional: offline => say so and exit 0.
 #   * bash 3.2 compatible (macOS): no associative arrays, no mapfile.
 
-# --- helpers (never eval, never print env values) ----------------------------
-env_get() { # env_get FILE KEY [DEFAULT]
-    local v
-    v=$(grep -m1 -E "^$2=" "$1" 2>/dev/null | cut -d= -f2-)
-    v="${v%\"}"; v="${v#\"}"
-    v=${v%\'}; v=${v#\'}
-    echo "${v:-${3:-}}"
-}
-
 # --- constants ---------------------------------------------------------------
 AET_ROOT="${AET_ROOT:?AET_ROOT must be set by bin/aetulla}"
+# shellcheck disable=SC1091
+source "$AET_ROOT/lib/profiles.sh"
+# else the settings below would silently be empty instead of the stored values or their defaults
+[[ ! -e "$AET_ROOT/.env" || -r "$AET_ROOT/.env" ]] || { echo "cannot read $AET_ROOT/.env: check its owner and permissions" >&2; exit 1; }
 AET_COMPOSE="$AET_ROOT/docker-compose.yml"
 AET_OVERRIDES=()         # compose override files, set during rollback (pins the previous images)
 AET_PROJECT="${COMPOSE_PROJECT_NAME:-$(env_get "$AET_ROOT/.env" COMPOSE_PROJECT_NAME "$(basename "$AET_ROOT" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')")}"
@@ -35,8 +30,6 @@ AET_BACKUP_ROOT="${AETULLA_BACKUP_DIR:-$(env_get "$AET_ROOT/.env" AETULLA_BACKUP
 AET_BACKUP_ROOT="${AET_BACKUP_ROOT/#\~/$HOME}"
 AET_BACKUP_KEEP="${AETULLA_BACKUP_KEEP:-$(env_get "$AET_ROOT/.env" AETULLA_BACKUP_KEEP 3)}"
 AET_MIN_FREE_KB=$((6 * 1024 * 1024))     # images (~4 GB) + a copy of the DBs
-# shellcheck disable=SC1091
-source "$AET_ROOT/lib/profiles.sh"
 # CORE_SERVICES = everything `up` and `update` touch. voice-profile services (stt, tts) are not here on purpose.
 # VERSIONED_SERVICES = the ones whose image comes from a registry.
 # OPTIONAL_SERVICES: managed (status, health, `update --channel latest`) ONLY while their container exists and runs; never started or required by `up`, `ensure_stack_up`,
@@ -191,16 +184,18 @@ preflight() {
 # --- .env merge: add keys new in .env.example, never touch existing ones --
 env_merge() {
     [[ -f "$AET_ROOT/.env.example" ]] || { echo "no .env.example"; return 0; }
-    ENV="$AET_ROOT/.env" EX="$AET_ROOT/.env.example" python3 -I - <<'PY'
-import os, re, datetime
-key = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)=')
-have = {m.group(1) for l in open(os.environ["ENV"]) if (m := key.match(l))}
-add = [l for l in open(os.environ["EX"]) if (m := key.match(l)) and m.group(1) not in have]
-if add:
-    with open(os.environ["ENV"], "a") as f:
+    LIB="$AET_ROOT/lib" ENV="$AET_ROOT/.env" EX="$AET_ROOT/.env.example" python3 -I - <<'PY'
+import os, sys, datetime
+sys.path.insert(0, os.environ["LIB"])
+import envfile
+have = {name for _, name, _ in envfile.assignments(envfile.load(os.environ["ENV"]))}
+example = envfile.load(os.environ["EX"])
+new = [(index, name) for index, name, _ in envfile.assignments(example) if name not in have]
+if new:
+    with open(os.environ["ENV"], "a", encoding="utf-8", errors="surrogateescape") as f:
         f.write(f"\n# added by aetulla update {datetime.date.today()}\n")
-        f.writelines(l if l.endswith("\n") else l + "\n" for l in add)
-    print("added keys: " + ", ".join(key.match(l).group(1) for l in add))
+        f.writelines(example[index] + "\n" for index, _ in new)
+    print("added keys: " + ", ".join(name for _, name in new))
 else:
     print("no new keys")
 PY

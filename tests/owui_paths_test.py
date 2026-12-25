@@ -50,8 +50,8 @@ class CredentialPaths(unittest.TestCase):
     def test_project_precedence(self):
         root = self.checkout("Some.Dir", "# c\nCOMPOSE_PROJECT_NAME=\"first\"\nCOMPOSE_PROJECT_NAME=later\n")
         self.assertEqual(self.paths(root, COMPOSE_PROJECT_NAME="fromenv")["project"], "fromenv")
-        self.assertEqual(self.paths(root)["project"], "first")
-        self.assertEqual(self.paths(root, COMPOSE_PROJECT_NAME="")["project"], "first")
+        self.assertEqual(self.paths(root)["project"], "later")          # the last line wins, as in compose
+        self.assertEqual(self.paths(root, COMPOSE_PROJECT_NAME="")["project"], "later")
         root = self.checkout("Quoted", "COMPOSE_PROJECT_NAME='single'\n")
         self.assertEqual(self.paths(root)["project"], "single")
 

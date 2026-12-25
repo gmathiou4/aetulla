@@ -462,6 +462,21 @@ check own-env-passes-again "$first $(reached_up) $(line QDRANT_API_KEY | wc -c |
 fresh; notty; printf '%s\n' "$(line COMPOSE_PROJECT_NAME)|$(line AETULLA_CTR_PREFIX)" > "$T/ident"
 check default-identity "$(cat "$T/ident")" "aetulla|aetulla-"
 
+# --- Y-171: a second run reads .env with the shared reader ---
+second_run() { env_file MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna "$@"; notty; }
+second_run 'export N8N_ENCRYPTION_KEY=abc'
+check n8n-key-export-kept "$(reached_up) $(line N8N_ENCRYPTION_KEY)" "1 abc"
+second_run 'N8N_ENCRYPTION_KEY="my key"'
+check n8n-key-quotes-kept "$(reached_up) $(line N8N_ENCRYPTION_KEY)" '1 "my key"'
+second_run N8N_ENCRYPTION_KEY=abc N8N_ENCRYPTION_KEY=
+check n8n-key-later-empty-line "$(reached_up) $(line N8N_ENCRYPTION_KEY)" "1 abc"
+second_run N8N_ENCRYPTION_KEY=abc N8N_ENCRYPTION_KEY=def
+check n8n-key-last-filled-line "$(reached_up) $(line N8N_ENCRYPTION_KEY)" "1 def"
+second_run OPEN_WEBUI_PORT=3000 'export OPEN_WEBUI_PORT=abc'
+check duplicate-last-line-checked "$RC $(grep -c 'OPEN_WEBUI_PORT (from .env) is not valid' "$T/setup.log")" "1 1"
+# the old reader name is gone: a caller left behind would fail only when its command runs
+check old-reader-name-gone "$(grep -rnw 'env_valu[e]' "$SRC/setup.sh" "$SRC/bin" "$SRC"/lib/*.sh "$SRC"/tests/*.sh)" ""
+
 # --- a folder name with capitals and a dot ---
 R0=$R; R=$T/Aetulla.Test; cp -R "$R0" "$R"
 fresh; notty
@@ -485,7 +500,7 @@ chk() { printf '%s\n' "$@" > "$R/.env"; RC=0; python3 -I "$R/lib/keys.py" --chec
 A=QDRANT_API_KEY; B=QDRANT_READ_ONLY_API_KEY
 fresh
 chk "$A=x" "$B=y" "$A=s3cret" "$B=s3cret"; check same-keys-last-lines "$RC $(said)" "1 1 0"
-chk "$A=s3cret" "$B=s3cret" "$A=x" "$B=y"; check same-keys-first-lines "$RC $(said)" "1 1 0"
+chk "$A=s3cret" "$B=s3cret" "$A=x" "$B=y"; check earlier-lines-equal-passes "$RC $(said)" "0 0 0"
 chk "$A=s3cret # full" "$B=s3cret # read"; check same-keys-comments "$RC $(said)" "1 1 0"
 chk "$A='s3cret'" "$B=\"s3cret\""; check same-keys-quoted "$RC $(said)" "1 1 0"
 QDRANT_API_KEY=s3cret chk "$B=s3cret"; check same-keys-env-and-file "$RC $(said)" "1 1 0"
@@ -493,7 +508,7 @@ QDRANT_API_KEY=other chk "$A=s3cret" "$B=s3cret"; check env-overrides-file "$RC 
 chk "$A=s3cret" "$B="; check one-key-empty "$RC $(said)" "0 0 0"
 
 # single-quoted values: the scripts read them without the quotes, and '' counts as empty
-eval "$(sed -n '/^env_get()/,/^}/p' "$R/lib/aetulla.sh")"
+source "$R/lib/profiles.sh"
 printf '%s\n' "$A='abc'" > "$R/.env"
 check env-get-single-quotes "$(env_get "$R/.env" "$A")" abc
 printf '%s\n' "$A=''" "$B=b" > "$R/.env"
