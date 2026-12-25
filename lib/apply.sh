@@ -435,16 +435,28 @@ apply_qdrant() { # apply_qdrant "1.13.6 1.14.1 ..." OLD
 
 # --- Ollama binary (opt-in, sudo) -------------------------------------------------------------
 apply_ollama_binary() { # apply_ollama_binary OLD NEW
+    local unit had_override=0 why="" detail="" dropin="/ollama.service.d/override.conf"
+    # No systemd service = macOS (app or Homebrew) or WSL2 without systemd: the installer and restart below do not fit.
+    if ! unit=$(systemctl cat ollama 2>/dev/null); then
+        warn "ollama: no systemd service here, not upgraded. Update Ollama the way you installed it"
+        res_add ollama-binary "$1" "$2" skipped "no systemd service: update it the way you installed it"; return 1
+    fi
+    if [[ "$unit" == *"$dropin"* ]]; then had_override=1; fi
     confirm "Upgrade Ollama $1 -> $2 with the official installer (sudo). Restarting ollama unloads the resident model; ollama-keepalive reloads it within 20 min. Run the installer?" always || { res_add ollama-binary "$1" "$2" skipped "not confirmed"; return 1; }
-    curl -fsSL https://ollama.com/install.sh | sh >>"$AET_LOG" 2>&1 || { bad "ollama installer failed (see log)"; res_add ollama-binary "$1" "$2" failed "installer"; return 1; }
+    # Pinned to the confirmed version: a release published during the run must not be installed and then fail the check.
+    curl -fsSL https://ollama.com/install.sh | OLLAMA_VERSION="$2" sh >>"$AET_LOG" 2>&1 || { bad "ollama installer failed (see log)"; res_add ollama-binary "$1" "$2" failed "installer"; AET_APPLY_FAILED=1; return 1; }
     if ! { sudo systemctl daemon-reload && sudo systemctl restart ollama; }; then
-        bad "could not restart ollama"; res_add ollama-binary "$1" "$2" failed "restart"; return 1
+        bad "could not restart ollama"; res_add ollama-binary "$1" "$2" failed "restart"; AET_APPLY_FAILED=1; return 1
     fi
     local t=0; until check_ollama; do sleep 2; t=$((t+2)); [[ $t -ge 60 ]] && break; done
     local v; v=$(curl -fsS -m 5 "$(ollama_url)/api/version" | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["version"])' 2>/dev/null)
-    if systemctl cat ollama 2>/dev/null | grep -q 'override.conf' && [[ "$v" == "$2" ]]; then
-        lock_set OLLAMA_VERSION "$v"; res_add ollama-binary "$1" "$v" updated "override.conf intact"; ok "ollama $v running, override.conf intact"
-    else bad "ollama: version '$v' / override.conf check failed"; res_add ollama-binary "$1" "${v:-?}" failed "verify"; return 1; fi
+    if [[ "$v" != "$2" ]]; then why="version is '${v:-unknown}', expected $2"
+    elif (( had_override )); then
+        unit=$(systemctl cat ollama 2>/dev/null)
+        if [[ "$unit" == *"$dropin"* ]]; then detail="override.conf intact"; else why="override.conf is gone"; fi
+    fi
+    if [[ -n "$why" ]]; then bad "ollama: $why"; res_add ollama-binary "$1" "${v:-?}" failed "$why"; AET_APPLY_FAILED=1; return 1; fi
+    lock_set OLLAMA_VERSION "$v"; res_add ollama-binary "$1" "$v" updated "$detail"; ok "ollama $v running${detail:+, $detail}"
 }
 
 # --- models -----------------------------------------------------------------------------------
