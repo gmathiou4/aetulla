@@ -22,7 +22,7 @@ case "$1" in
     image) [[ "$2" != inspect ]] ;;               # no locally built image exists
     inspect) case "${3:-}" in
                  *State.Running*) echo true ;;
-                 *Config.Image*) echo "img-$4" ;;
+                 *Config.Image*) [[ -z "${FAKE_NO_CTR:-}" ]] || exit 1; echo "img-$4" ;;
                  *Config.Env*) echo "PLAYWRIGHT_VERSION=$FAKE_PW" ;;
                  *) exit 1 ;;
              esac ;;
@@ -135,18 +135,20 @@ check off-latest-python-recorded "$(grep '^recorded ' <<< "$out")" "recorded sha
 # --- setup.sh starts the pair only when selected ---
 printf '#!/bin/sh\nprintf "NAME\\nqwen3:8b x\\nnomic-embed-text:latest x\\n"\n' > "$T/bin/ollama"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/curl"
 chmod +x "$T/bin/ollama" "$T/bin/curl"
-setup() { : > "$FAKE_LOG"; ( cd "$R" && /bin/bash setup.sh </dev/null ) > "$T/setup.log" 2>&1; }
+# FAKE_NO_CTR: the stub's "img-NAME" is no version, so setup.sh's version guard must find no container here
+setup() { : > "$FAKE_LOG"; ( cd "$R" && FAKE_NO_CTR=1 /bin/bash setup.sh </dev/null ) > "$T/setup.log" 2>&1; }
 ups() { grep -c ' up -d --build ' "$FAKE_LOG"; }
-started() { grep ' up -d --build ' "$FAKE_LOG" | grep -oE 'playwright|web-extractor' | paste -sd' ' -; }
-env_file X=1; setup
+started() { sed -n 's/^.* up -d --build //p' "$FAKE_LOG" | grep -oE 'playwright|web-extractor' | paste -sd' ' -; }
+rm -rf "$AETULLA_HOME"   # the update cases above left their locks
+env_file X=1; FAKE_CID=cid setup
 check setup-off-ran-to-up "$(ups)" 1
 check setup-off-not-started "$(started)" ""
 check setup-off-removes "$(removed)" 1
-env_file COMPOSE_PROFILES=playwright; setup
+env_file COMPOSE_PROFILES=playwright; FAKE_CID=cid setup
 check setup-on-started "$(started)" "playwright web-extractor"
 check setup-on-keeps "$(removed)" 0
-env_file X=1; FAKE_RM_RC=1 setup
-check setup-remove-failure-reported "$(grep -c 'could not remove the playwright / web-extractor' "$T/setup.log")" 1
+env_file X=1; FAKE_CID=cid FAKE_RM_RC=1 setup
+check setup-remove-failure-reported "$(grep -c 'could not remove playwright / web-extractor' "$T/setup.log")" 1
 check setup-remove-failure-goes-on "$(ups)" 1
 
 # --- egress check: a switched-off pair runs for the check only ---

@@ -160,9 +160,11 @@ n8n cannot use its existing data: restore `.env` first. A Mem0 filter you edited
 in Open WebUI, its other settings and its on/off switch stay as they are. If
 mem0 does not start in time, setup still creates your account, skips the memory
 check and ends with an error: run it again. To just start an installed stack,
-use `bin/aetulla up` and skip `setup.sh`. After `bin/aetulla update`, don't
-re-run setup.sh: it starts the versions pinned in this repo, which can be older
-than your updated data. Use `bin/aetulla up`.
+use `bin/aetulla up` and skip `setup.sh`.
+After `bin/aetulla update`, a re-run starts the versions the update installed
+(`~/.aetulla/resolved.lock`), not older ones. If that file and the containers of
+this folder do not match, setup stops before it starts a container and says what
+to do.
 
 ## Sign-in and credentials
 
@@ -812,7 +814,9 @@ failed or not tested.
    COMPOSE_PROJECT_NAME=second OPEN_WEBUI_PORT=3001 N8N_PORT=5679 MEM0_PORT=8766 \
      QDRANT_HTTP_PORT=6433 QDRANT_GRPC_PORT=6434 ./setup.sh
    ```
-   Both installs use the versions pinned in the release. In the **same browser
+   Both installs use the versions pinned in the release, or those in
+   `~/.aetulla/resolved.lock` if an update on this machine wrote that file.
+   In the **same browser
    profile**, sign in to the second one. It must succeed on the first
    submission, with an email that differs from the first. Then sign out of the
    first install and sign in again.

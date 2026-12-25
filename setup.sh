@@ -354,17 +354,8 @@ bash installer/pull_models.sh
 
 echo ""
 echo "=== [4/6] Bringing stack up ==="
-# Named services only (never a bare `up`); the LiteLLM gateway is started only if a key was configured.
-services=(mem0_store ollama-keepalive mem0 open-webui)
-if in_profiles .env playwright; then services+=(playwright web-extractor)
-else   # containers left by an earlier release; with none to remove this succeeds
-    docker compose --profile playwright rm -sf playwright web-extractor >/dev/null 2>&1 \
-        || warn "could not remove the playwright / web-extractor containers: run bin/aetulla up to retry"
-fi
-if [[ $N8N_ON == 1 ]]; then services+=(n8n); fi
-if [[ -n "${LITELLM_MASTER_KEY:-}" ]]; then services+=(litellm); fi
-mkdir -p "${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}"     # else Docker creates the bind mount owned by root
-docker compose up -d --build "${services[@]}"
+# The same start path as `bin/aetulla up`: the installed versions, and a stop instead of a downgrade.
+bin/aetulla up --setup || { fail "The stack did not start. Setup is NOT finished: see the message above."; exit 1; }
 CTR="${AETULLA_CTR_PREFIX:-}"
 echo "Waiting for open-webui health check (up to $((OWUI_WAIT_SECONDS / 60)) minutes)..."
 rc=0

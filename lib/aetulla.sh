@@ -67,7 +67,10 @@ die()  { bad "$*"; exit 1; }
 
 # --- helpers (never eval, never print env values) ----------------------------
 # The model-lock directory is bind-mounted into litellm and ollama-keepalive: it must exist BEFORE compose runs, or Docker creates it root-owned.
-ensure_lock_dir() { mkdir -p "${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}" 2>/dev/null; }
+ensure_lock_dir() {
+    local d="${AETULLA_LOCK_DIR:-$(env_get "$AET_ROOT/.env" AETULLA_LOCK_DIR "$HOME/.aetulla/locks")}"
+    mkdir -p "${d/#\~/$HOME}" 2>/dev/null     # a ~ read from .env is still literal here
+}
 dc() {
     ensure_lock_dir
     local f args=(-f "$AET_COMPOSE")
@@ -1038,6 +1041,8 @@ hw_set() { # hw_set KEY VALUE [reset]  one mark; non-HW keys are ignored
 }
 # An existing container (running OR stopped) newer than the lock means the lock is stale (interrupted update):
 # recreating it from the lock would run old code on a migrated DB.
+# ctr_check [exact]: `exact` (setup.sh) also stops on a container OLDER than resolved.lock: that lock is shared by all
+# installs on this machine, and setup must not upgrade data without a backup.
 ctr_check() {
     local pair c k have eff
     for pair in open-webui:OPENWEBUI_VERSION n8n:N8N_VERSION mem0_store:QDRANT_VERSION; do
@@ -1047,6 +1052,9 @@ ctr_check() {
         have=$(tag_of "$have"); eff=$(lock_val_eff "$k")
         if [[ -n "$eff" ]] && ver_lt "$eff" "$have"; then
             die "refusing to start: $c exists at $have but the lock says $k=$eff (interrupted update?). Set $k=$have in $(eff_lock), or 'aetulla rollback'."
+        fi
+        if [[ "${1:-}" == exact && -f "$AET_LOCK_RESOLVED" && -n "$eff" ]] && ver_lt "$have" "$eff"; then
+            die "refusing to start: $c is at $have but $AET_LOCK_RESOLVED says $k=$eff. Run these one at a time: 1) bin/aetulla backup all  2) docker start $(cns "${CORE_SERVICES[@]}" | tr '\n' ' ') 3) bin/aetulla update  4) ./setup.sh"
         fi
     done
 }
@@ -1121,9 +1129,10 @@ cmd_disable() {
 # Start the core services with the effective lock (named services only, never a bare `compose up`).
 # `--recreate SERVICE...` (egress-check) force-recreates exactly those, behind the same lock and guards.
 cmd_up() {
-    local recreate=0
+    local recreate=0 setup=0
     case "${1:-}" in
         "") ;;
+        --setup) setup=1; [[ $# -eq 1 ]] || die "usage: aetulla up [--recreate SERVICE...]" ;;   # internal: setup.sh
         --recreate) recreate=1; shift; [[ $# -gt 0 ]] || die "usage: aetulla up --recreate SERVICE..." ;;
         *) die "usage: aetulla up [--recreate SERVICE...]" ;;
     esac
@@ -1131,7 +1140,7 @@ cmd_up() {
     python3 -I "$AET_ROOT/lib/keys.py" --check "$AET_ROOT/.env" || exit 1
     use_effective_lock
     hw_check
-    ctr_check
+    if (( setup )); then ctr_check exact; else ctr_check; fi
     n8n_reconcile
     if (( recreate )); then
         local s svcs=()
@@ -1141,6 +1150,9 @@ cmd_up() {
         (( ${#svcs[@]} )) || return 0                  # an empty list would recreate EVERY service
         [[ " ${svcs[*]} " != *" playwright "* && " ${svcs[*]} " != *" web-extractor "* ]] || browser_refresh
         dc up -d --force-recreate --no-deps "${svcs[@]}"
+    elif (( setup )); then      # setup.sh waits for Open WebUI and seeds the filter itself: webui.db may not exist yet
+        browser_reconcile
+        dc up -d --build "${CORE_SERVICES[@]}"
     else
         capture_filter_state      # a running WebUI: before it can be recreated
         browser_reconcile
