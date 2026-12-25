@@ -6,7 +6,7 @@ Exception: a filter from before 1.4.1 that sends no Qdrant key has no fingerprin
 Without --upgrade, only a filter that does not send the Qdrant key yet is replaced (Y-161).
 Usage: filter_sync.py WEBUI_DB NEW_FILTER.py [--upgrade] [--check] [--expected HASH]
   --upgrade --check prints the installed fingerprint; --upgrade writes need it as --expected.
-Exit: 0 nothing to do / updated, 1 error, 2 wrong arguments, 3 (--check) update needed,
+Exit: 0 nothing to do (also: no database or function table yet) / updated, 1 error, 2 wrong arguments, 3 (--check) update needed,
       4 edited or someone else's filter: not touched.
 """
 import argparse
@@ -28,6 +28,10 @@ KNOWN_FILTERS = {
 
 # older releases have no fingerprint here, so an edited one cannot be told from the original
 FIRST_FINGERPRINTED = (1, 4, 1)
+
+# printed on stderr: the caller reads the fingerprint from stdout
+NOT_SET_UP = ("Mem0 filter: nothing to sync, Open WebUI has not set up its database yet. "
+              "To install the filter, run ./setup.sh")
 
 
 def fingerprint(content: str) -> str:
@@ -88,6 +92,11 @@ def _stored(con: sqlite3.Connection) -> "str | None":
 
 
 def _sync(con: sqlite3.Connection, content: str, args: argparse.Namespace) -> int:
+    # with --expected a filter was there a moment ago: then a missing table is an error
+    if args.expected is None and con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='function'").fetchone() is None:
+        print(NOT_SET_UP, file=sys.stderr)
+        return 0
     installed = _stored(con)
     if args.expected is not None and (installed is None or fingerprint(installed) != args.expected):
         raise ValueError("the filter changed since it was checked")
@@ -130,8 +139,12 @@ def main(argv):
         if args.upgrade and not args.check and args.expected is None:
             raise ValueError("an upgrade needs --expected from --upgrade --check")
         content = Path(args.source).read_text(encoding="utf-8")
+        db = Path(args.db).resolve()
+        if args.expected is None and not db.exists():
+            print(NOT_SET_UP, file=sys.stderr)
+            return 0
         # mode=ro/rw: never create a database that is not there
-        uri = Path(args.db).resolve().as_uri() + ("?mode=ro" if args.check else "?mode=rw")
+        uri = db.as_uri() + ("?mode=ro" if args.check else "?mode=rw")
         con = sqlite3.connect(uri, uri=True, timeout=30, isolation_level=None)
         try:
             if not args.check:

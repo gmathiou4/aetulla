@@ -178,6 +178,10 @@ class BackupTests(unittest.TestCase):
         self.assertIn("fingerprint", out)
         self.sql("DROP TABLE function")
         code, out, calls = self.run_filter()
+        self.assertEqual((code, calls), (0, ["check --upgrade --check"]), out)
+        self.assertIn("nothing to sync", out)
+        (self.dir / "webui.db").write_text("not a database" * 100, encoding="utf-8")
+        code, out, calls = self.run_filter()
         self.assertEqual((code, calls), (1, ["check --upgrade --check"]), out)
         self.assertIn("ERROR", out)
 
@@ -627,6 +631,17 @@ class DispatchTests(unittest.TestCase):
         self.assert_no_restart(command, calls, out)
         self.assertEqual(self.rows(), after, out)
         self.assertEqual(self.backups(), backups, out)
+
+    def test_up_on_an_empty_volume(self):
+        db = self.dir / "webui.db"
+        db.unlink()
+        for running in ("false", "true"):
+            (self.dir / "running").write_text(running, encoding="utf-8")
+            out, calls = self.aetulla(*self.UP)      # also asserts exit code 0
+            self.assertIn("nothing to sync", out)
+            self.assertNotIn("write", calls, out)
+            self.assertFalse(db.exists(), out)
+            self.assertEqual(self.backups(), [], out)
 
     def test_up_and_offline_updates_deliver_once(self):
         for command in (self.UP, *self.UPDATES):
