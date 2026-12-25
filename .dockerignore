@@ -1,0 +1,10 @@
+# Allowlist: .env and its backups are in this folder and must never reach a build.
+# A new COPY in Dockerfile.mem0 needs a line here.
+*
+!memory.py.patched
+!config.py.patched
+!categorization.py.patched
+!memories.py.patched
+!patch_mem0_ollama.py
+!patch_mem0_api.py
+!local_guard.py
