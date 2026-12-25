@@ -95,6 +95,9 @@ cfg_json() { dc --profile voice --profile playwright --profile n8n config --form
 compose_image() { # compose_image SERVICE -> image reference the tree wants
     cfg_json | S="$1" python3 -I -c 'import json,os,sys;print(json.load(sys.stdin)["services"][os.environ["S"]].get("image",""))'
 }
+compose_env_names() { # compose_env_names SERVICE -> names (never values) of the variables compose sets
+    cfg_json | S="$1" python3 -I -c 'import json,os,sys;print("\n".join(json.load(sys.stdin)["services"][os.environ["S"]].get("environment") or {}))'
+}
 # docker prints an empty line for a missing container: print nothing then, so `ctr_image X || ...` stays clean
 ctr_image() { local i; i=$(docker inspect -f '{{.Config.Image}}' "$(cn "$1")" 2>/dev/null) && echo "$i"; }
 tag_of() { local i=${1%%@*}; echo "${i##*:}" | sed -e 's/^v//' -e 's/-noble$//'; }   # tag@sha256:... -> the tag
@@ -214,7 +217,7 @@ keep_image() { # keep_image SERVICE IMAGE_ID BK
     docker tag "$2" "$tag" && echo "$tag" >> "$3/image-tags"
 }
 backup_local_images() { # backup_local_images BK : record what each locally built service RUNS; any failure fails the backup
-    local BK=$1 s c id tag
+    local BK=$1 s c id tag n names blank
     : > "$BK/local-images.env"
     for s in "${LOCAL_BUILDS[@]}"; do
         c=$(cn "$s")
@@ -225,7 +228,10 @@ backup_local_images() { # backup_local_images BK : record what each locally buil
             keep_image "$s" "$id" "$BK" || { bad "$s: could not tag the running image"; return 1; }
         else   # already rebuilt since this container started: the only copy left is the container itself
             tag="$(img_repo "$(local_image_name "$s")"):aetulla-backup-$(basename "$BK")"
-            docker commit "$c" "$tag" >/dev/null && echo "$tag" >> "$BK/image-tags" &&
+            # commit copies the container's environment, secrets included: blank all that compose sets again at start
+            names=$(compose_env_names "$s") && [[ -n "$names" ]] || { bad "$s: cannot read its variable names from compose, container not saved"; return 1; }
+            blank=(); for n in $names; do blank+=(--change "ENV $n="); done
+            docker commit "${blank[@]}" "$c" "$tag" >/dev/null && echo "$tag" >> "$BK/image-tags" &&
                 id=$(docker image inspect -f '{{.Id}}' "$tag") || { bad "$s: the running image is gone and the container could not be saved"; return 1; }
             warn "container $c: its image no longer exists (rebuilt since it started) — saved the container itself with docker commit"
         fi
