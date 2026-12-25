@@ -444,6 +444,7 @@ already in memory, or the API key file
 
 | Command | What it does |
 |---|---|
+| `bin/aetulla status` | shows versions, health, the last backup and an Ollama advisory. Exit code of `status`: 0 healthy, 1 down or unhealthy, 2 degraded (only an optional service that is running is unhealthy) |
 | `bin/aetulla up` | starts the core services by name, on the installed versions |
 | `bin/aetulla enable n8n` / `disable n8n` | turns the [optional n8n](#n8n-optional) on or off; its data is kept |
 | `bin/aetulla backup all` | backs up and verifies everything (or one of `webui`, `mem0`, `qdrant`, `n8n`). `rollback` cannot use these folders: [restore them by hand](#restoring-a-manual-backup) |

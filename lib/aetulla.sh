@@ -646,6 +646,7 @@ restore_qdrant() { # restore_qdrant BK
 
 # --- health checks (READ-ONLY) -------------------------------------------
 FAILED=()
+DEGRADED=()              # optional services that run but are not healthy: only `status` reports them (exit 2)
 forced() { [[ ",${HEALTH_FORCE_FAIL:-}," == *",$1,"* ]]; }
 
 wait_for() { # wait_for NAME TIMEOUT_S CMD...   -> prints one result line, records failures
@@ -807,9 +808,11 @@ local_auth_filter() { # local_auth_filter [--no-backup]   (--no-backup: only for
 
 hc_litellm() { http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" LITELLM_PORT 4000)/health/liveliness"; }
 health_optional() { # informational only: an optional service must never fail the CORE health result
+    DEGRADED=()
     local s; for s in "${OPTIONAL_SERVICES[@]}"; do
         optional_running "$s" || continue
-        if "hc_$s"; then ok "$s (optional) healthy"; else warn "$s (optional) is running but NOT healthy"; fi
+        if "hc_$s"; then ok "$s (optional) healthy"
+        else warn "$s (optional) is running but NOT healthy"; DEGRADED+=("$s"); fi
     done
 }
 
@@ -1229,6 +1232,8 @@ cmd_lock() {
     esac
 }
 
+# Exit code (scripts and apps read it): 0 healthy, 1 down or unhealthy, 2 degraded = only an optional service is unhealthy.
+# The 2 is made here and not in health_all: rollback reads a 2 as "refused".
 cmd_status() {
     preflight_light
     use_effective_lock
@@ -1243,16 +1248,17 @@ cmd_status() {
     done
     (( N8N_ON )) || printf '  %-18s %s\n' n8n "disabled (optional)"
     (( BROWSER_ON )) || printf '  %-18s %s\n' web-extractor "disabled (optional)"
-    for c in "${OPTIONAL_SERVICES[@]}"; do   # optional: shown only when installed, never part of the health verdict
+    for c in "${OPTIONAL_SERVICES[@]}"; do   # optional: shown only when installed; running but unhealthy means exit 2
         docker inspect "$(cn "$c")" >/dev/null 2>&1 || continue
         printf '  %-18s %-8s %s\n' "$c" "$(is_running "$c" && echo running || echo stopped)" "$(tag_of "$(ctr_image "$c")") (optional)"
     done
     for c in "${CORE_SERVICES[@]}"; do
-        is_running "$c" || { warn "stack is not fully running — health checks skipped"; ollama_advice; echo "  last backup: $(latest_backup)"; return 0; }
+        is_running "$c" || { warn "stack is not fully running — health checks skipped"; ollama_advice; echo "  last backup: $(latest_backup)"; return 1; }
     done
     health_all
     local rc=$?
     health_e2e || rc=1
+    if (( rc == 0 && ${#DEGRADED[@]} > 0 )); then rc=2; fi
     ollama_advice
     echo "  last backup: $(latest_backup)"
     return $rc

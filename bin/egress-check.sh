@@ -111,7 +111,9 @@ http200 "http://127.0.0.1:$WEBUI_PORT/health" || die "Open WebUI did not come ba
 
 # ---- 2b. health gate: a stack that did not come up healthy proves nothing ---------------------------------------------------
 say "health gate (bin/aetulla status)"
-if ! bin/aetulla status >"$WORK/status.log" 2>&1 || grep -q 'not fully running' "$WORK/status.log"; then
+status_rc=0
+bin/aetulla status >"$WORK/status.log" 2>&1 || status_rc=$?
+if [[ $status_rc -ne 0 && $status_rc -ne 2 ]]; then     # 2 = only an optional service is unhealthy
     cat "$WORK/status.log" >&2
     die "the stack is not healthy after the recreate: INCONCLUSIVE (capture stopped, nothing classified)"
 fi
