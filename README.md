@@ -259,7 +259,7 @@ not install. Edit that file before you set `LITELLM_MASTER_KEY`.
 
 ## Connecting your own tools
 
-Scripts, Hermes and n8n need an API key to call Qdrant. Get it with
+Scripts, other tools and n8n need an API key to call Qdrant. Get it with
 `bin/aetulla credentials`; your tools never need to read `.env`.
 
 ```bash
@@ -290,7 +290,7 @@ subshell so it does not stay in your terminal. Replace `./my-tool.sh`:
 )
 ```
 
-- **Hermes and other tools:** put the printed value in the tool's own secret
+- **Scripts and other tools:** put the printed value in the tool's own secret
   setting. Do not write it into source files, and fetch it again if it changes.
 - **n8n (inside this stack):** use the URL `http://mem0_store:6333` (always `6333`
   here). Store the key in an n8n credential, not in the workflow: the Qdrant
@@ -647,6 +647,12 @@ the file headers for details).
 6. **Local callers only** (`patch_mem0_api.py`, `local_guard.py`). The API has
    no authentication, so CORS is removed and a request with a non-local `Host`
    or `Origin` is refused (see [Local API security](#local-api-security)).
+
+`memory.py.patched` also appends a rule to Mem0's default fact-extraction
+prompt; the built-in rule only keeps negations and names no language.
+`MEM0_EXTRACTION_RULES` in `.env` replaces it, and `setup.sh` keeps your value
+when you run it again. To have Greeklish 'den/dn' read as "not", use the example
+line from `.env.example`.
 
 `DATABASE_URL` uses a **4-slash** `sqlite:////data/openmemory.db` path
 (`sqlite:///relative` vs `sqlite:////absolute` — three vs four slashes

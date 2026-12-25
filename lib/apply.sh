@@ -496,14 +496,14 @@ apply_derived() {
     while IFS='|' read -r _ n base; do
         mf="$AET_MODELFILES/$n.Modelfile"
         want=$(sed -n 's/^PARAMETER[[:space:]]\{1,\}num_ctx[[:space:]]\{1,\}\([0-9]\{1,\}\).*/\1/p' "$mf" | head -1)
-        confirm "re-create $n from $base and load it once to verify CONTEXT ${want:-?}. Loading ~23 GB displaces the resident $llm (restored afterwards). Hermes must be idle. Proceed?" always \
+        confirm "re-create $n from $base and load it once to verify CONTEXT ${want:-?}. Loading it displaces the resident $llm (restored afterwards). Programs that use a local model must be idle. Proceed?" always \
             || { res_add "model $n" "-" "-" skipped "re-create not confirmed"; continue; }
         old_id=$(list_id "$n")
         if ! ollama create "$n" -f "$mf" >>"$AET_LOG" 2>&1; then res_add "model $n" "${old_id:-?}" "${old_id:-?}" failed "ollama create failed"; continue; fi
         curl -fsS -m 600 -X POST "$(ollama_url)/api/generate" -d "{\"model\":\"$n\",\"prompt\":\"\",\"keep_alive\":\"2m\"}" >/dev/null 2>&1
         ctx=$(ollama ps | grep "^$n" | head -1)
         if [[ -n "$want" ]] && echo "$ctx" | grep -qw "$want"; then ok "$n: ollama ps shows CONTEXT $want"; res_add "model $n" "${old_id:-?}" "$(list_id "$n")" updated "re-created; CONTEXT $want verified"
-        else bad "$n: ollama ps does NOT show CONTEXT ${want:-?}: ${ctx:-not loaded}"; res_add "model $n" "${old_id:-?}" "$(list_id "$n")" failed "CONTEXT ${want:-?} not confirmed — fix before using Hermes"; fi
+        else bad "$n: ollama ps does NOT show CONTEXT ${want:-?}: ${ctx:-not loaded}"; res_add "model $n" "${old_id:-?}" "$(list_id "$n")" failed "CONTEXT ${want:-?} not confirmed — fix before using $n"; fi
         curl -fsS -m 60 -X POST "$(ollama_url)/api/generate" -d "{\"model\":\"$n\",\"prompt\":\"\",\"keep_alive\":0}" >/dev/null 2>&1
         curl -fsS -m 600 -X POST "$(ollama_url)/api/generate" -d "{\"model\":\"$llm\",\"prompt\":\"ok\",\"stream\":false,\"keep_alive\":\"24h\"}" >/dev/null 2>&1
         echo "  ollama ps after restoring $llm:"; ollama ps | sed 's/^/    /'

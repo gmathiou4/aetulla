@@ -142,7 +142,7 @@ def reset_memory_client():
     _config_hash = None
 
 
-DEFAULT_EXTRACTION_RULE = "Preserve negations exactly; Greeklish 'den/dn' = not."
+DEFAULT_EXTRACTION_RULE = "Preserve negations exactly."
 
 
 def llm_section():

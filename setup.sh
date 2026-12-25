@@ -95,6 +95,8 @@ valid_email() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za
 valid_path() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9_./+@][A-Za-z0-9._/+@-]*$ ]]; }       # no space, quote, $, ;, `, ...
 valid_token() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9._~-]{1,255}$ ]]; }                  # API keys (setup generates 64 hex; 255 = the regex repeat limit of bash 3.2 and macOS)
 valid_profiles() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9*][A-Za-z0-9_.*-]*(,[A-Za-z0-9*][A-Za-z0-9_.*-]*)*$ ]]; }
+# Free text, written to .env in double quotes: refuse what is special inside them.
+valid_rules() { case $1 in *[\"\$\`\\]*|*$'\n'*|*$'\r'*) return 1 ;; esac; }
 setting_ok() { # setting_ok KEY VALUE
     case $1 in
         COMPOSE_PROJECT_NAME) valid_project "$2" ;;
@@ -107,12 +109,13 @@ setting_ok() { # setting_ok KEY VALUE
         AETULLA_LOCK_DIR|AETULLA_BACKUP_DIR) valid_path "$2" ;;
         AETULLA_ADMIN_EMAIL) valid_email "$2" ;;
         COMPOSE_PROFILES) valid_profiles "$2" ;;
+        MEM0_EXTRACTION_RULES) valid_rules "$2" ;;
         *) return 1 ;;
     esac
 }
 SETTING_KEYS="COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT
     QDRANT_GRPC_PORT QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR
-    AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL EMBED_MODEL EMBED_DIMS"
+    AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL EMBED_MODEL EMBED_DIMS MEM0_EXTRACTION_RULES"
 # Which keys the caller set, recorded before setup assigns any of them itself: the error message names the real source.
 FROM_ENV=" "
 for k in $SETTING_KEYS COMPOSE_PROFILES; do
@@ -263,7 +266,9 @@ fi
 check_settings late
 for k in $SETTING_KEYS; do
     v="${!k:-$(env_get .env "$k")}"
-    if [[ -n "$v" ]]; then export "AET_SET_$k=$v"; fi
+    [[ -n "$v" ]] || continue
+    [[ $k != MEM0_EXTRACTION_RULES ]] || v="\"$v\""     # a sentence: .env is sourced
+    export "AET_SET_$k=$v"
 done
 
 echo ""

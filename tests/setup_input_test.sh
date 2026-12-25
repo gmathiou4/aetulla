@@ -470,7 +470,8 @@ fresh; AETULLA_CTR_PREFIX= notty
 check empty-prefix-env "$(reached_up)" 1
 # every instance setting setup checks: setup.sh's SETTING_KEYS plus COMPOSE_PROFILES (one list for both loops below)
 KEYS="COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT QDRANT_GRPC_PORT
-    QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL COMPOSE_PROFILES EMBED_MODEL EMBED_DIMS"
+    QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL COMPOSE_PROFILES EMBED_MODEL EMBED_DIMS
+    MEM0_EXTRACTION_RULES"
 fresh; for k in $KEYS; do export "$k="; done
 notty
 check all-empty "$(reached_up)" 1
@@ -494,6 +495,27 @@ check bad-env-names-environment "$RC $(grep -c 'COMPOSE_PROJECT_NAME (from the e
 # --- a re-run keeps the stored embedding model and its size ---
 env_file MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna EMBED_MODEL=mxbai-embed-large EMBED_DIMS=1024; notty
 check rerun-keeps-embed "$(reached_up) $(line EMBED_MODEL) $(line EMBED_DIMS)" "1 mxbai-embed-large 1024"
+
+# --- Y-181: MEM0_EXTRACTION_RULES is a sentence the user wrote: kept over re-runs, refused if .env could run it ---
+rules_env() { env_file MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna "$@"; }
+rules_line() { grep '^MEM0_EXTRACTION_RULES=' "$R/.env"; }
+keeps() { rules_env "$2"; notty; notty; check "$1" "$(reached_up) $(rules_line)" "1 $2"; }
+keeps rules-kept "MEM0_EXTRACTION_RULES=\"Preserve negations exactly; Greeklish 'den/dn' = not.\""
+keeps rules-greek-kept 'MEM0_EXTRACTION_RULES="Το «δεν» σημαίνει άρνηση."'
+keeps rules-none-kept 'MEM0_EXTRACTION_RULES="none"'
+fresh; MEM0_EXTRACTION_RULES='Keep negations; a = b.' notty
+check rules-from-environment "$(reached_up) $(rules_line)" '1 MEM0_EXTRACTION_RULES="Keep negations; a = b."'
+rules_env 'MEM0_EXTRACTION_RULES="x $(touch PWNED)"'; before=$(sum); notty
+check rules-subst-in-file "$RC $(sum) $(reached_up) $(pwned)" "1 $before 0 no"
+rules_env; before=$(sum); MEM0_EXTRACTION_RULES='x $(touch PWNED)' notty
+check rules-subst-in-environment "$RC $(sum) $(reached_up) $(pwned)" "1 $before 0 no"
+# absent: setup adds no line of its own (only what .env.example ships, if anything)
+rules_env; notty
+check rules-absent "$(reached_up) $(grep -c '^MEM0_EXTRACTION_RULES=' "$R/.env")" "1 $(grep -c '^MEM0_EXTRACTION_RULES=' "$R/.env.example")"
+# a user enables the example by removing only the '#': the next run must keep it
+check rules-example-form "$(grep -c '^#MEM0_EXTRACTION_RULES=' "$R/.env.example")" 1
+example=$(grep '^#MEM0_EXTRACTION_RULES=' "$R/.env.example")
+keeps rules-example-uncommented "${example#?}"
 
 # --- what setup itself produces must pass its own rules ---
 fresh; cp "$R/.env.example" "$R/.env"; notty
