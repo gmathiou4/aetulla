@@ -21,7 +21,7 @@ case "$1" in
     *) exit 0 ;;
 esac
 STUB
-printf '#!/bin/sh\nprintf "NAME\\nqwen3:8b x\\nqwen2.5:3b-instruct x\\nqwen2.5:14b-instruct x\\nhf.co/org/m:Q4_K_M x\\nnomic-embed-text:latest x\\n"\n' > "$T/bin/ollama"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/curl"
+printf '#!/bin/sh\nprintf "NAME\\nqwen3:8b x\\nqwen2.5:3b-instruct x\\nqwen2.5:14b-instruct x\\nhf.co/org/m:Q4_K_M x\\nnomic-embed-text:latest x\\nmxbai-embed-large:latest x\\n"\n' > "$T/bin/ollama"; printf '#!/bin/sh\nexit 0\n' > "$T/bin/curl"
 chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH" HOME="$T/home" AETULLA_HOME="$T/home/.aetulla" FAKE_LOG="$T/calls.log"
 unset COMPOSE_PROFILES COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION AETULLA_ADMIN_EMAIL MEM0_USER_ID
@@ -133,18 +133,31 @@ elif "/collections/" in url:
         log("qdrant-config " + f.read().strip())
     log("qdrant " + url)
     good = {"result": {"config": {"params": {"vectors": {"size": 768}}}}}
+
+    def answer(status, body):
+        # like curl: -f hides the body of an error and exits 22, -w is printed in every case
+        failed = status >= 400 and has_f
+        out = args[args.index("-w") + 1] if "-w" in args else ""
+        text = "" if failed else body if isinstance(body, str) else json.dumps(body)
+        sys.stdout.write(text + out.replace("\\n", "\n").replace("%{http_code}", str(status)))
+        sys.exit(22 if failed else 0)
+
+    with open(os.path.join(state, "log")) as f:
+        tries = sum(1 for l in f if l.startswith("qdrant "))
     if kind == "qdrant-timeout":
         sys.exit(28)
-    if kind == "qdrant-http":
-        # without -f the error body would be read as a good answer
-        if has_f:
-            sys.exit(22)
-        reply(good)
+    if kind == "qdrant-refused" or (kind == "qdrant-late" and tries < 3):
+        sys.exit(7)
+    errors = {"qdrant-401": 401, "qdrant-403": 403, "qdrant-missing": 404, "qdrant-http": 500}
+    if kind in errors:
+        answer(errors[kind], good)
     if kind == "qdrant-malformed":
-        reply("<html>")
+        answer(200, "<html>")
+    if kind == "qdrant-nosize":
+        good["result"]["config"]["params"]["vectors"] = {}
     if kind == "qdrant-dims":
         good["result"]["config"]["params"]["vectors"]["size"] = 1536
-    reply(good)
+    answer(200, good)
 elif url.endswith("/api/v1/memories/filter"):
     body = json.loads(args[args.index("-d") + 1])
     log("filter " + json.dumps(body, sort_keys=True))
@@ -279,17 +292,35 @@ base-noitems|1|0|1|no valid baseline
 base-error|1|0|1|no valid baseline
 stopped|1|1|4|recall check failed
 TABLE
-    # scenario | message of the failed check. The memory check passes, setup still fails.
-    while IFS='|' read -r s msg; do
+    # scenario | Qdrant requests | "dims mismatch" lines | message of the failed check. The memory check passes, setup still fails.
+    while IFS='|' read -r s tries mismatch msg; do
         mrun "$s"
         check "$s" "$RC $(count '^post ') $(count '^filter ') $(said 'recall check passed') $(said "$msg") $(said 'Setup complete') $(leftovers)" "1 1 2 1 1 0 0"
+        check "$s-qdrant" "$(count '^qdrant ') $(said 'dims mismatch') $(said "$(line QDRANT_READ_ONLY_API_KEY)")" "$tries $mismatch 0"
     done <<'TABLE'
-qdrant-timeout|dims mismatch (got 'ERR'
-qdrant-http|dims mismatch (got 'ERR'
-qdrant-malformed|dims mismatch (got 'ERR'
-qdrant-dims|dims mismatch (got '1536'
-webui-seed|Open WebUI seeding failed
+qdrant-timeout|3|0|Qdrant did not answer on port 6333 (curl exit 28)
+qdrant-refused|3|0|Qdrant did not answer on port 6333 (curl exit 7)
+qdrant-401|1|0|Qdrant refused the API key (HTTP 401)
+qdrant-403|1|0|Qdrant refused the API key (HTTP 403)
+qdrant-missing|1|0|Qdrant collection 'openmemory_admin' does not exist yet
+qdrant-http|3|0|Qdrant gave an unusable answer (HTTP 500)
+qdrant-malformed|1|0|Qdrant collection 'openmemory_admin' could not be read
+qdrant-nosize|1|0|Qdrant collection 'openmemory_admin' could not be read
+qdrant-dims|1|1|dims mismatch (got '1536', expected 768)
+webui-seed|1|0|Open WebUI seeding failed
 TABLE
+    mrun qdrant-late
+    check qdrant-recovers "$RC $(count '^qdrant ') $(said "Qdrant collection 'openmemory_admin' at 768 dims") $(said 'Setup complete')" "0 3 1 1"
+    env_file MEM0_USER_ID=admin QDRANT_COLLECTION=openmemory_admin EMBED_DIMS=1536; mstate qdrant-dims; notty
+    check own-dims "$RC $(said 'at 1536 dims') $(said 'Verifying 1536-dim collection') $(said 'dims mismatch')" "0 1 1 0"
+    env_file MEM0_USER_ID=admin QDRANT_COLLECTION=openmemory_admin QDRANT_HTTP_PORT=16333; mstate qdrant-refused; notty
+    check qdrant-custom-port "$RC $(said 'did not answer on port 16333')" "1 1"
+    # a json.py in the checkout must not be what reads Qdrant's answer
+    printf '%s\n' 'import sys' 'del sys.modules["json"]' 'sys.path.pop(0)' 'import json' \
+        'def planted(*a, **k): raise ValueError("planted")' 'json.load = planted' > "$R/json.py"
+    mrun growth
+    check qdrant-answer-isolated "$RC $(said 'at 768 dims')" "0 1"
+    rm -f "$R/json.py"
     mrun growth
     check complete "$RC $(said 'Setup complete')" "0 1"
     check qdrant-request "$(count '^qdrant http://localhost:6333/collections/openmemory_admin$') $(count "^qdrant-config header = \"api-key: $(line QDRANT_READ_ONLY_API_KEY)\"$")" "1 1"
@@ -304,6 +335,10 @@ TABLE
     for msg in 'HTTP error' 'error object' 'not valid JSON' 'unexpected response body' 'seed write failed' 'recall check failed'; do
         check "readme $msg" "$(grep -cF -- '`'"$msg"'`' "$SRC/README.md")" 1
     done
+    warned=$(grep -n 'deletes ALL your stored memories' "$SRC/README.md" | head -1 | cut -d: -f1)
+    deletes=$(grep -n -- '-X DELETE' "$SRC/README.md" | head -1 | cut -d: -f1)
+    check readme-warns-before-delete "$([[ -n $warned && -n $deletes && $warned -lt $deletes ]] && echo yes || echo no)" yes
+    check readme-port-note "$(grep -c 'in both commands if you set' "$SRC/README.md")" 1
     marker_line=MEMORY_VERIFICATION_OK
 fi
 echo "passed=$pass failed=$fail"
@@ -415,6 +450,8 @@ QDRANT_API_KEY|abc123|a b
 QDRANT_READ_ONLY_API_KEY|def456|k;touch PWNED
 LLM_MODEL|qwen2.5:3b-instruct|qwen3:8b x
 KEEPALIVE_MODEL|hf.co/org/m:Q4_K_M|$(touch PWNED)
+EMBED_MODEL|mxbai-embed-large|a b
+EMBED_DIMS|1024|x
 AETULLA_LOCK_DIR|@T@/locks|/tmp/a b
 AETULLA_BACKUP_DIR|@T@/bk|/tmp/`touch PWNED`
 AETULLA_ADMIN_EMAIL|a.b@example.org|a b@c.d
@@ -433,7 +470,7 @@ fresh; AETULLA_CTR_PREFIX= notty
 check empty-prefix-env "$(reached_up)" 1
 # every instance setting setup checks: setup.sh's SETTING_KEYS plus COMPOSE_PROFILES (one list for both loops below)
 KEYS="COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT QDRANT_GRPC_PORT
-    QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL COMPOSE_PROFILES"
+    QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL COMPOSE_PROFILES EMBED_MODEL EMBED_DIMS"
 fresh; for k in $KEYS; do export "$k="; done
 notty
 check all-empty "$(reached_up)" 1
@@ -453,6 +490,10 @@ env_file 'COMPOSE_PROJECT_NAME="Bad Name"' MEM0_USER_ID=anna QDRANT_COLLECTION=o
 check bad-stored-names-env-file "$RC $(grep -c 'COMPOSE_PROJECT_NAME (from .env)' "$T/setup.log")" "1 1"
 fresh; COMPOSE_PROJECT_NAME='Bad Name' notty
 check bad-env-names-environment "$RC $(grep -c 'COMPOSE_PROJECT_NAME (from the environment)' "$T/setup.log")" "1 1"
+
+# --- a re-run keeps the stored embedding model and its size ---
+env_file MEM0_USER_ID=anna QDRANT_COLLECTION=openmemory_anna EMBED_MODEL=mxbai-embed-large EMBED_DIMS=1024; notty
+check rerun-keeps-embed "$(reached_up) $(line EMBED_MODEL) $(line EMBED_DIMS)" "1 mxbai-embed-large 1024"
 
 # --- what setup itself produces must pass its own rules ---
 fresh; cp "$R/.env.example" "$R/.env"; notty

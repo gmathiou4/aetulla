@@ -152,7 +152,7 @@ If the check fails, the message says where:
 **Re-running `setup.sh`** keeps your Open WebUI account and password, your
 `N8N_ENCRYPTION_KEY`, memory username,
 profiles (`COMPOSE_PROFILES`) and instance settings (project name, ports, chat
-model). If it finds n8n data from an earlier install, n8n stays enabled. It asks
+model, embedding model and its size). If it finds n8n data from an earlier install, n8n stays enabled. It asks
 for the timezone again, detects the Ollama URL again, and rewrites the rest of `.env` from the
 template, so **other edits you made there are lost**. The old file is kept as
 `.env.bak.<timestamp>`. If `.env` itself is missing, a new key is generated and
@@ -322,20 +322,32 @@ These steps confirm it.
 
 2. **Check the Qdrant collection.** It is named after the memory username,
    `openmemory_<username>`. Read the name from `.env` (run this in the
-   `aetulla` folder):
+   `aetulla` folder; change `6333` in both commands if you set
+   `QDRANT_HTTP_PORT`):
    ```bash
    COL=$(grep -m1 '^QDRANT_COLLECTION=' .env | cut -d= -f2)
    COL=${COL:-openmemory_default}
    KEY=$(bin/aetulla credentials qdrant-ro) \
      && curl -s -K <(printf 'header = "api-key: %s"\n' "$KEY") "http://127.0.0.1:6333/collections/$COL" | python3 -m json.tool | grep -A2 '"vectors"'
    ```
-   Expect `"size": 768` (or whatever `EMBED_DIMS` you set). If it shows the
-   wrong size, your embedder model changed after the collection already
-   existed — mem0 does not re-dimension an existing collection. Deleting it
-   **erases the stored memory vectors**, so back up first. Mem0 creates the
-   collection only when its client starts, so restart it after the delete; the
-   next write then creates the collection again. To get the old vectors back
-   from that backup, see [Restoring a manual backup](#restoring-a-manual-backup):
+   Expect `"size": 768` (or whatever `EMBED_DIMS` you set). If you see no
+   number, or `setup.sh` says that Qdrant did not answer, refused the key or has
+   no collection yet, the size is **not** wrong: delete nothing. Follow
+   the message instead.
+
+   If it shows a **different number**, look at `EMBED_MODEL` and `EMBED_DIMS` in
+   `.env` first. If you had set other values (an older copy is in
+   `.env.bak.<timestamp>`), put them back, run `bin/aetulla up` and delete
+   nothing. Otherwise your embedder model changed after the collection already
+   existed: mem0 does not re-dimension an existing collection, so it must be
+   deleted and created again. Mem0 creates it only when its client starts, so
+   the last command restarts mem0. To get the old vectors back from the backup,
+   see [Restoring a manual backup](#restoring-a-manual-backup).
+
+   > **Warning: the next command deletes ALL your stored memories.** Run it only
+   > if the command above showed a different number. It makes a backup first and
+   > stops if that fails.
+
    ```bash
    bin/aetulla backup all \
      && KEY=$(bin/aetulla credentials qdrant) \
@@ -739,7 +751,9 @@ docker compose --env-file .env --env-file "$LOCK" build --no-cache mem0 \
 ```
 
 **Qdrant collection has the wrong vector size / writes silently fail to
-embed.** See "First-run checklist" step 2 above — back up, delete and restart `mem0`.
+embed.** Go to "First-run checklist" step 2 above. Delete the collection only if
+`setup.sh` prints `dims mismatch` or that step shows a different number. The
+delete removes all stored memories, so read its warning first.
 
 **`open-webui` can't reach `mem0`/`qdrant`/`ollama`.** The
 containers that call Ollama reach the host via `host.docker.internal` + `extra_hosts: host.docker.internal:host-gateway`

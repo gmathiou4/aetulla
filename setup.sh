@@ -88,6 +88,7 @@ valid_tz() {
 # character class, so it behaves the same in bash 3.2 and on BSD tools.
 valid_port() { local LC_ALL=C; [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 )); }
 valid_model() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; }             # ollama name: qwen3:8b, hf.co/org/m:Q4
+valid_dims() { local LC_ALL=C; [[ $1 =~ ^[1-9][0-9]{0,4}$ ]]; }
 valid_project() { local LC_ALL=C; [[ $1 =~ ^[a-z0-9][a-z0-9_-]*$ ]]; }                   # compose project name rules
 valid_prefix() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; }             # container-name characters
 valid_email() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; }
@@ -101,7 +102,8 @@ setting_ok() { # setting_ok KEY VALUE
         QDRANT_COLLECTION) safe_stored_name "$2" ;;
         OPEN_WEBUI_PORT|N8N_PORT|MEM0_PORT|QDRANT_HTTP_PORT|QDRANT_GRPC_PORT|LITELLM_PORT) valid_port "$2" ;;
         QDRANT_API_KEY|QDRANT_READ_ONLY_API_KEY) valid_token "$2" ;;
-        LLM_MODEL|KEEPALIVE_MODEL) valid_model "$2" ;;
+        LLM_MODEL|KEEPALIVE_MODEL|EMBED_MODEL) valid_model "$2" ;;
+        EMBED_DIMS) valid_dims "$2" ;;
         AETULLA_LOCK_DIR|AETULLA_BACKUP_DIR) valid_path "$2" ;;
         AETULLA_ADMIN_EMAIL) valid_email "$2" ;;
         COMPOSE_PROFILES) valid_profiles "$2" ;;
@@ -110,7 +112,7 @@ setting_ok() { # setting_ok KEY VALUE
 }
 SETTING_KEYS="COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT
     QDRANT_GRPC_PORT QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR
-    AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL"
+    AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL EMBED_MODEL EMBED_DIMS"
 # Which keys the caller set, recorded before setup assigns any of them itself: the error message names the real source.
 FROM_ENV=" "
 for k in $SETTING_KEYS COMPOSE_PROFILES; do
@@ -532,13 +534,44 @@ else
 fi
 
 echo ""
-echo "=== [6/6] Verifying 768-dim collection + end-to-end recall ==="
+echo "=== [6/6] Verifying ${EMBED_DIMS:-768}-dim collection + end-to-end recall ==="
 COLLECTION="${QDRANT_COLLECTION:-openmemory_default}"
-DIMS=$(curl -f -s --max-time 10 -K <(printf 'header = "api-key: %s"\n' "${QDRANT_READ_ONLY_API_KEY:-}") "http://localhost:${QDRANT_HTTP_PORT:-6333}/collections/${COLLECTION}" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['config']['params']['vectors']['size'])" 2>/dev/null || echo "ERR")
+QD_NL=$'\n'
+# Retry for a short time: Qdrant may still be starting. A good answer or a 4xx is final.
+for attempt in 1 2 3; do
+    (( attempt == 1 )) || sleep 2
+    QD_RC=0
+    QD_REPLY=$(curl -f -s --max-time 10 -w '\n%{http_code}' -K <(printf 'header = "api-key: %s"\n' "${QDRANT_READ_ONLY_API_KEY:-}") "http://localhost:${QDRANT_HTTP_PORT:-6333}/collections/${COLLECTION}") || QD_RC=$?
+    QD_HTTP=${QD_REPLY##*$QD_NL}      # the last line is the HTTP status
+    if [[ $QD_RC -eq 0 || ( $QD_RC -eq 22 && $QD_HTTP == 4?? ) ]]; then break; fi
+done
+QD_BODY=${QD_REPLY%$QD_NL[0-9][0-9][0-9]}
+DIMS=$(printf '%s' "$QD_BODY" | python3 -I -c "import json,sys; print(json.load(sys.stdin)['result']['config']['params']['vectors']['size'])" 2>/dev/null || echo "ERR")
 if [[ "$DIMS" == "${EMBED_DIMS:-768}" ]]; then
     ok "Qdrant collection '${COLLECTION}' at ${DIMS} dims"
+elif [[ $QD_RC -eq 22 && ( $QD_HTTP == 401 || $QD_HTTP == 403 ) ]]; then
+    fail "Qdrant refused the API key (HTTP ${QD_HTTP}). The memory collection was not checked."
+    echo "  QDRANT_READ_ONLY_API_KEY in .env must be the key Qdrant was started with. Run: bin/aetulla up"
+    STATUS_OK=0
+elif [[ $QD_RC -eq 22 && $QD_HTTP == 404 ]]; then
+    fail "Qdrant collection '${COLLECTION}' does not exist yet."
+    echo "  mem0 creates it when it starts. Run: docker compose restart mem0, then ./setup.sh again."
+    STATUS_OK=0
+elif [[ $QD_RC -eq 22 ]]; then
+    fail "Qdrant gave an unusable answer (HTTP ${QD_HTTP}). The memory collection was not checked."
+    echo "  Do not delete anything. See: docker compose logs mem0_store"
+    STATUS_OK=0
+elif [[ $QD_RC -ne 0 && $QD_RC -ne 22 ]]; then
+    fail "Qdrant did not answer on port ${QDRANT_HTTP_PORT:-6333} (curl exit ${QD_RC}). The memory collection was not checked."
+    echo "  Do not delete anything. See: docker compose logs mem0_store. Then run ./setup.sh again."
+    STATUS_OK=0
+elif [[ ! "$DIMS" =~ ^[0-9]+$ ]]; then
+    fail "Qdrant collection '${COLLECTION}' could not be read. The memory collection was not checked."
+    echo "  Do not delete anything. See: docker compose logs mem0_store"
+    STATUS_OK=0
 else
     fail "Qdrant collection dims mismatch (got '${DIMS}', expected ${EMBED_DIMS:-768})"
+    echo "  Read step 2 of the First-run checklist in README.md before you change anything."
     STATUS_OK=0
 fi
 
