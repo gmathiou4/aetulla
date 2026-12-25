@@ -95,7 +95,8 @@ cfg_json() { dc --profile voice --profile playwright --profile n8n config --form
 compose_image() { # compose_image SERVICE -> image reference the tree wants
     cfg_json | S="$1" python3 -I -c 'import json,os,sys;print(json.load(sys.stdin)["services"][os.environ["S"]].get("image",""))'
 }
-ctr_image() { docker inspect -f '{{.Config.Image}}' "$(cn "$1")" 2>/dev/null; }
+# docker prints an empty line for a missing container: print nothing then, so `ctr_image X || ...` stays clean
+ctr_image() { local i; i=$(docker inspect -f '{{.Config.Image}}' "$(cn "$1")" 2>/dev/null) && echo "$i"; }
 tag_of() { local i=${1%%@*}; echo "${i##*:}" | sed -e 's/^v//' -e 's/-noble$//'; }   # tag@sha256:... -> the tag
 img_digest() { case $1 in *@sha256:*) echo "sha256:${1##*@sha256:}" ;; esac; }          # the pinned digest of an image reference, if any
 optional_running() { docker inspect "$(cn "$1")" >/dev/null 2>&1 && is_running "$1"; }          # an OPTIONAL service that exists AND runs
@@ -367,8 +368,8 @@ backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) o
 backup_create() { # sets BK; writes meta.env, manifest.json, DB copies, files tgz, qdrant, images.prev.yml
     BK="$AET_BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$BK" && chmod 700 "$BK"
-    backup_dbs "$BK" || return 1
-    backup_qdrant "$BK" || return 1
+    { backup_dbs "$BK" && backup_qdrant "$BK"; } ||
+        { mv "$BK" "$AET_BACKUP_ROOT/failed-$(basename "$BK")"; return 1; }
     local coll
     coll=$(env_get "$AET_ROOT/.env" QDRANT_COLLECTION openmemory_default)
     { echo "TS=$(basename "$BK")"; echo "GIT_MODE=$GIT_MODE"; echo "PREV_GIT_REF=$(git -C "$AET_ROOT" rev-parse HEAD 2>/dev/null)"
@@ -461,16 +462,22 @@ cmd_backup() {
     esac
     [[ $# -eq 1 ]] || { echo "usage: aetulla backup <webui|mem0|qdrant|n8n|all>"; return 2; }
     preflight_light
+    use_effective_lock     # container missing: the helper image must be the installed one, not the compose default
     umask 077
     dir="$AET_BACKUP_ROOT/manual-$(date +%Y%m%d-%H%M%S)-$1"
     mkdir -p "$AET_BACKUP_ROOT" && mkdir "$dir" || { bad "cannot create $dir"; return 1; }
     for t in "${targets[@]}"; do [[ $t == qdrant ]] || dbs+=("$t"); done
-    if { (( ${#dbs[@]} == 0 )) || backup_dbs "$dir" "${dbs[*]}"; } &&
-       { [[ " ${targets[*]} " != *" qdrant "* ]] || backup_qdrant "$dir"; } &&
-       backup_verify "$dir" "${targets[@]}"; then
+    # one failed part must not stop the others, and every unsaved part is named
+    local rc=0 missed=
+    (( ${#dbs[@]} == 0 )) || backup_dbs "$dir" "${dbs[*]}" || rc=1
+    if [[ " ${targets[*]} " == *" qdrant "* ]]; then backup_qdrant "$dir" || missed=" qdrant"; fi
+    for t in "${targets[@]}"; do
+        [[ " $missed " == *" $t "* ]] || backup_verify "$dir" "$t" || missed="$missed $t"
+    done
+    if (( rc == 0 )) && [[ -z "$missed" ]]; then
         ok "BACKUP OK $dir"
     else
-        : > "$dir/FAILED"; bad "BACKUP FAILED (kept for inspection: $dir) — do not make the change"; return 1
+        : > "$dir/FAILED"; bad "BACKUP FAILED, not saved:${missed:- (see the error above)} (kept for inspection: $dir) — do not make the change"; return 1
     fi
 }
 
@@ -1325,6 +1332,14 @@ update_sync_filter() {
     local_auth_filter
 }
 
+# without these containers the backup holds no images, and a failed update could not be rolled back
+require_rollback_containers() {
+    local s
+    for s in open-webui mem0 mem0_store; do
+        [[ -n "$(ctr_image "$s")" ]] || die "$s has no container, so this update could not be rolled back. Run bin/aetulla up first, then update again. Nothing was changed."
+    done
+}
+
 # Legacy apply path = channel locked: install exactly what docker-compose.yml / versions.lock pin.
 update_apply_pins() {
     echo "Aetulla update (channel: locked)"
@@ -1350,6 +1365,7 @@ update_apply_pins() {
         ollama_advice
         return 0
     fi
+    require_rollback_containers || return 1
     check_playwright_pin || return 1
     backup_create || die "backup failed — nothing was changed"
     local bk=$BK
