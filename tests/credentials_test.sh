@@ -85,7 +85,7 @@ check_readme_keys() {
     local ex=$T/ex block name want
     mkdir -p "$ex/bin" "$ex/real/bin" "$ex/real/lib" "$ex/stubs" "$ex/bk/qdrant"
     cp "$root/bin/aetulla" "$ex/real/bin/"
-    cp "$keys" "$ex/real/lib/"
+    cp "$keys" "$root/lib/envfile.py" "$ex/real/lib/"
     : >"$ex/bk/qdrant/c1.snapshot"
     echo 'QDRANT_COLLECTION=c1' >"$ex/.env"
     # Only `credentials` is real: `backup` must not touch a stack.
@@ -254,7 +254,7 @@ check no-fallback 1 '' "$f"
 grep -qF 'is not set in .env. To create it, run: bin/aetulla up' "$T/err" || fail reader 'missing key: no fix hint'
 printf '%s\n' "$ro=''" >"$f"
 check quoted-empty 1 '' "$f"
-grep -qF 'Keep one line' "$T/err" || fail reader 'quoted empty key: wrong fix hint'
+grep -qF 'is not set in .env. To create it, run: bin/aetulla up' "$T/err" || fail reader 'quoted empty key: wrong fix hint'
 printf '%s\n' "$ro=b" >"$f"
 check missing-admin 1 '' "$f" qdrant
 check minimum 0 b "$f" qdrant-ro

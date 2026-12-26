@@ -12,17 +12,12 @@
 #     Network is optional: offline => say so and exit 0.
 #   * bash 3.2 compatible (macOS): no associative arrays, no mapfile.
 
-# --- helpers (never eval, never print env values) ----------------------------
-env_get() { # env_get FILE KEY [DEFAULT]
-    local v
-    v=$(grep -m1 -E "^$2=" "$1" 2>/dev/null | cut -d= -f2-)
-    v="${v%\"}"; v="${v#\"}"
-    v=${v%\'}; v=${v#\'}
-    echo "${v:-${3:-}}"
-}
-
 # --- constants ---------------------------------------------------------------
 AET_ROOT="${AET_ROOT:?AET_ROOT must be set by bin/aetulla}"
+# shellcheck disable=SC1091
+source "$AET_ROOT/lib/profiles.sh"
+# else the settings below would silently be empty instead of the stored values or their defaults
+[[ ! -e "$AET_ROOT/.env" || -r "$AET_ROOT/.env" ]] || { echo "cannot read $AET_ROOT/.env: check its owner and permissions" >&2; exit 1; }
 AET_COMPOSE="$AET_ROOT/docker-compose.yml"
 AET_OVERRIDES=()         # compose override files, set during rollback (pins the previous images)
 AET_PROJECT="${COMPOSE_PROJECT_NAME:-$(env_get "$AET_ROOT/.env" COMPOSE_PROJECT_NAME "$(basename "$AET_ROOT" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')")}"
@@ -35,8 +30,6 @@ AET_BACKUP_ROOT="${AETULLA_BACKUP_DIR:-$(env_get "$AET_ROOT/.env" AETULLA_BACKUP
 AET_BACKUP_ROOT="${AET_BACKUP_ROOT/#\~/$HOME}"
 AET_BACKUP_KEEP="${AETULLA_BACKUP_KEEP:-$(env_get "$AET_ROOT/.env" AETULLA_BACKUP_KEEP 3)}"
 AET_MIN_FREE_KB=$((6 * 1024 * 1024))     # images (~4 GB) + a copy of the DBs
-# shellcheck disable=SC1091
-source "$AET_ROOT/lib/profiles.sh"
 # CORE_SERVICES = everything `up` and `update` touch. voice-profile services (stt, tts) are not here on purpose.
 # VERSIONED_SERVICES = the ones whose image comes from a registry.
 # OPTIONAL_SERVICES: managed (status, health, `update --channel latest`) ONLY while their container exists and runs; never started or required by `up`, `ensure_stack_up`,
@@ -74,7 +67,10 @@ die()  { bad "$*"; exit 1; }
 
 # --- helpers (never eval, never print env values) ----------------------------
 # The model-lock directory is bind-mounted into litellm and ollama-keepalive: it must exist BEFORE compose runs, or Docker creates it root-owned.
-ensure_lock_dir() { mkdir -p "${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}" 2>/dev/null; }
+ensure_lock_dir() {
+    local d="${AETULLA_LOCK_DIR:-$(env_get "$AET_ROOT/.env" AETULLA_LOCK_DIR "$HOME/.aetulla/locks")}"
+    mkdir -p "${d/#\~/$HOME}" 2>/dev/null     # a ~ read from .env is still literal here
+}
 dc() {
     ensure_lock_dir
     local f args=(-f "$AET_COMPOSE")
@@ -99,7 +95,11 @@ cfg_json() { dc --profile voice --profile playwright --profile n8n config --form
 compose_image() { # compose_image SERVICE -> image reference the tree wants
     cfg_json | S="$1" python3 -I -c 'import json,os,sys;print(json.load(sys.stdin)["services"][os.environ["S"]].get("image",""))'
 }
-ctr_image() { docker inspect -f '{{.Config.Image}}' "$(cn "$1")" 2>/dev/null; }
+compose_env_names() { # compose_env_names SERVICE -> names (never values) of the variables compose sets
+    cfg_json | S="$1" python3 -I -c 'import json,os,sys;print("\n".join(json.load(sys.stdin)["services"][os.environ["S"]].get("environment") or {}))'
+}
+# docker prints an empty line for a missing container: print nothing then, so `ctr_image X || ...` stays clean
+ctr_image() { local i; i=$(docker inspect -f '{{.Config.Image}}' "$(cn "$1")" 2>/dev/null) && echo "$i"; }
 tag_of() { local i=${1%%@*}; echo "${i##*:}" | sed -e 's/^v//' -e 's/-noble$//'; }   # tag@sha256:... -> the tag
 img_digest() { case $1 in *@sha256:*) echo "sha256:${1##*@sha256:}" ;; esac; }          # the pinned digest of an image reference, if any
 optional_running() { docker inspect "$(cn "$1")" >/dev/null 2>&1 && is_running "$1"; }          # an OPTIONAL service that exists AND runs
@@ -191,16 +191,18 @@ preflight() {
 # --- .env merge: add keys new in .env.example, never touch existing ones --
 env_merge() {
     [[ -f "$AET_ROOT/.env.example" ]] || { echo "no .env.example"; return 0; }
-    ENV="$AET_ROOT/.env" EX="$AET_ROOT/.env.example" python3 -I - <<'PY'
-import os, re, datetime
-key = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)=')
-have = {m.group(1) for l in open(os.environ["ENV"]) if (m := key.match(l))}
-add = [l for l in open(os.environ["EX"]) if (m := key.match(l)) and m.group(1) not in have]
-if add:
-    with open(os.environ["ENV"], "a") as f:
+    LIB="$AET_ROOT/lib" ENV="$AET_ROOT/.env" EX="$AET_ROOT/.env.example" python3 -I - <<'PY'
+import os, sys, datetime
+sys.path.insert(0, os.environ["LIB"])
+import envfile
+have = {name for _, name, _ in envfile.assignments(envfile.load(os.environ["ENV"]))}
+example = envfile.load(os.environ["EX"])
+new = [(index, name) for index, name, _ in envfile.assignments(example) if name not in have]
+if new:
+    with open(os.environ["ENV"], "a", encoding="utf-8", errors="surrogateescape") as f:
         f.write(f"\n# added by aetulla update {datetime.date.today()}\n")
-        f.writelines(l if l.endswith("\n") else l + "\n" for l in add)
-    print("added keys: " + ", ".join(key.match(l).group(1) for l in add))
+        f.writelines(example[index] + "\n" for index, _ in new)
+    print("added keys: " + ", ".join(name for _, name in new))
 else:
     print("no new keys")
 PY
@@ -215,7 +217,7 @@ keep_image() { # keep_image SERVICE IMAGE_ID BK
     docker tag "$2" "$tag" && echo "$tag" >> "$3/image-tags"
 }
 backup_local_images() { # backup_local_images BK : record what each locally built service RUNS; any failure fails the backup
-    local BK=$1 s c id tag
+    local BK=$1 s c id tag n names blank
     : > "$BK/local-images.env"
     for s in "${LOCAL_BUILDS[@]}"; do
         c=$(cn "$s")
@@ -226,7 +228,10 @@ backup_local_images() { # backup_local_images BK : record what each locally buil
             keep_image "$s" "$id" "$BK" || { bad "$s: could not tag the running image"; return 1; }
         else   # already rebuilt since this container started: the only copy left is the container itself
             tag="$(img_repo "$(local_image_name "$s")"):aetulla-backup-$(basename "$BK")"
-            docker commit "$c" "$tag" >/dev/null && echo "$tag" >> "$BK/image-tags" &&
+            # commit copies the container's environment, secrets included: blank all that compose sets again at start
+            names=$(compose_env_names "$s") && [[ -n "$names" ]] || { bad "$s: cannot read its variable names from compose, container not saved"; return 1; }
+            blank=(); for n in $names; do blank+=(--change "ENV $n="); done
+            docker commit "${blank[@]}" "$c" "$tag" >/dev/null && echo "$tag" >> "$BK/image-tags" &&
                 id=$(docker image inspect -f '{{.Id}}' "$tag") || { bad "$s: the running image is gone and the container could not be saved"; return 1; }
             warn "container $c: its image no longer exists (rebuilt since it started) — saved the container itself with docker commit"
         fi
@@ -369,15 +374,17 @@ backup_qdrant() { # backup_qdrant DIR -> one snapshot per collection (running) o
 backup_create() { # sets BK; writes meta.env, manifest.json, DB copies, files tgz, qdrant, images.prev.yml
     BK="$AET_BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$BK" && chmod 700 "$BK"
-    backup_dbs "$BK" || return 1
-    backup_qdrant "$BK" || return 1
+    { backup_dbs "$BK" && backup_qdrant "$BK"; } ||
+        { mv "$BK" "$AET_BACKUP_ROOT/failed-$(basename "$BK")"; return 1; }
     local coll
     coll=$(env_get "$AET_ROOT/.env" QDRANT_COLLECTION openmemory_default)
     { echo "TS=$(basename "$BK")"; echo "GIT_MODE=$GIT_MODE"; echo "PREV_GIT_REF=$(git -C "$AET_ROOT" rev-parse HEAD 2>/dev/null)"
       echo "QDRANT_COLLECTION=$coll"; echo "PREV_QDRANT_IMAGE=$(ctr_image mem0_store)"; echo "PREV_PLAYWRIGHT=$(ctr_pw_version playwright)"; } > "$BK/meta.env"
     cp -p "$AET_ROOT/.env" "$BK/.env.bak"; chmod 600 "$BK/.env.bak"   # never in the repo root
     # keep the images local builds were running, so rollback needs no rebuild/network
-    backup_local_images "$BK" || { drop_backup_images "$BK"; mv "$BK" "$AET_BACKUP_ROOT/failed-$(basename "$BK")"; return 1; }
+    # the lock that belongs to these images; releases before Y-151 also read the .src file
+    { cp "$(eff_lock)" "$BK/versions.prev.lock" && eff_lock > "$BK/versions.prev.lock.src" && backup_local_images "$BK"; } ||
+        { drop_backup_images "$BK"; mv "$BK" "$AET_BACKUP_ROOT/failed-$(basename "$BK")"; return 1; }
     snapshot_images "$BK/images.prev.yml"
     # retention: newest N survive (portable: no GNU head -n -N)
     find "$AET_BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort -r | tail -n +$((AET_BACKUP_KEEP + 1)) | while read -r old; do drop_backup_images "$old"; rm -rf "$old"; done
@@ -461,16 +468,22 @@ cmd_backup() {
     esac
     [[ $# -eq 1 ]] || { echo "usage: aetulla backup <webui|mem0|qdrant|n8n|all>"; return 2; }
     preflight_light
+    use_effective_lock     # container missing: the helper image must be the installed one, not the compose default
     umask 077
     dir="$AET_BACKUP_ROOT/manual-$(date +%Y%m%d-%H%M%S)-$1"
     mkdir -p "$AET_BACKUP_ROOT" && mkdir "$dir" || { bad "cannot create $dir"; return 1; }
     for t in "${targets[@]}"; do [[ $t == qdrant ]] || dbs+=("$t"); done
-    if { (( ${#dbs[@]} == 0 )) || backup_dbs "$dir" "${dbs[*]}"; } &&
-       { [[ " ${targets[*]} " != *" qdrant "* ]] || backup_qdrant "$dir"; } &&
-       backup_verify "$dir" "${targets[@]}"; then
+    # one failed part must not stop the others, and every unsaved part is named
+    local rc=0 missed=
+    (( ${#dbs[@]} == 0 )) || backup_dbs "$dir" "${dbs[*]}" || rc=1
+    if [[ " ${targets[*]} " == *" qdrant "* ]]; then backup_qdrant "$dir" || missed=" qdrant"; fi
+    for t in "${targets[@]}"; do
+        [[ " $missed " == *" $t "* ]] || backup_verify "$dir" "$t" || missed="$missed $t"
+    done
+    if (( rc == 0 )) && [[ -z "$missed" ]]; then
         ok "BACKUP OK $dir"
     else
-        : > "$dir/FAILED"; bad "BACKUP FAILED (kept for inspection: $dir) — do not make the change"; return 1
+        : > "$dir/FAILED"; bad "BACKUP FAILED, not saved:${missed:- (see the error above)} (kept for inspection: $dir) — do not make the change"; return 1
     fi
 }
 
@@ -485,6 +498,19 @@ restore_local_images() { # restore_local_images BK
         docker tag "$id" "$img" || { bad "could not retag the $s image as $img"; rc=1; }
     done < "$1/local-images.env"
     return $rc
+}
+restore_lock() { # restore_lock BK : the next `up` must start the versions that belong to the restored data
+    local prev="$1/versions.prev.lock"
+    if [[ -f "$prev" ]]; then
+        if [[ "$(cat "$prev")" == "$(cat "$AET_LOCK_COMMITTED")" ]]; then
+            rm -f "$AET_LOCK_RESOLVED" || return 1        # versions.lock already says the same
+        else
+            mkdir -p "$AET_STATE" && cp "$prev" "$AET_LOCK_RESOLVED.tmp" && chmod 600 "$AET_LOCK_RESOLVED.tmp" &&
+                mv "$AET_LOCK_RESOLVED.tmp" "$AET_LOCK_RESOLVED" || return 1
+        fi
+    fi
+    use_effective_lock
+    hw_bump "$(eff_lock)" reset      # the DBs were restored too: the high-water mark follows the restored lock
 }
 restore_data() { # restore_data BK  (stack must be stopped). Hard gate: logical hash == manifest BEFORE start.
     local bk=$1 helper mounts=()
@@ -633,6 +659,7 @@ restore_qdrant() { # restore_qdrant BK
 
 # --- health checks (READ-ONLY) -------------------------------------------
 FAILED=()
+DEGRADED=()              # optional services that run but are not healthy: only `status` reports them (exit 2)
 forced() { [[ ",${HEALTH_FORCE_FAIL:-}," == *",$1,"* ]]; }
 
 wait_for() { # wait_for NAME TIMEOUT_S CMD...   -> prints one result line, records failures
@@ -794,9 +821,11 @@ local_auth_filter() { # local_auth_filter [--no-backup]   (--no-backup: only for
 
 hc_litellm() { http200 "http://127.0.0.1:$(env_get "$AET_ROOT/.env" LITELLM_PORT 4000)/health/liveliness"; }
 health_optional() { # informational only: an optional service must never fail the CORE health result
+    DEGRADED=()
     local s; for s in "${OPTIONAL_SERVICES[@]}"; do
         optional_running "$s" || continue
-        if "hc_$s"; then ok "$s (optional) healthy"; else warn "$s (optional) is running but NOT healthy"; fi
+        if "hc_$s"; then ok "$s (optional) healthy"
+        else warn "$s (optional) is running but NOT healthy"; DEGRADED+=("$s"); fi
     done
 }
 
@@ -972,6 +1001,9 @@ do_rollback() { # do_rollback BK
     fi
     restore_local_images "$bk" ||
         { AET_OVERRIDES=(); bad "image restore FAILED — stack left stopped. Retry: bin/aetulla rollback $bk"; return 1; }
+    # before the start and the checks: if those fail, the lock must already match the restored data
+    restore_lock "$bk" ||
+        { AET_OVERRIDES=(); bad "lock restore FAILED — stack left stopped (do not run 'aetulla up'). Retry: bin/aetulla rollback $bk"; return 1; }
     # Backups of a legacy install carry the registry Playwright image, whose version lived in an
     # `npx -y playwright@X` run command: restore that command too (one-time migration shim).
     pw=$(sed -n 's|^    image: mcr.microsoft.com/playwright:v\([0-9.]*\)-noble$|\1|p' "$bk/images.prev.yml")
@@ -1043,6 +1075,8 @@ hw_set() { # hw_set KEY VALUE [reset]  one mark; non-HW keys are ignored
 }
 # An existing container (running OR stopped) newer than the lock means the lock is stale (interrupted update):
 # recreating it from the lock would run old code on a migrated DB.
+# ctr_check [exact]: `exact` (setup.sh) also stops on a container OLDER than resolved.lock: that lock is shared by all
+# installs on this machine, and setup must not upgrade data without a backup.
 ctr_check() {
     local pair c k have eff
     for pair in open-webui:OPENWEBUI_VERSION n8n:N8N_VERSION mem0_store:QDRANT_VERSION; do
@@ -1052,6 +1086,9 @@ ctr_check() {
         have=$(tag_of "$have"); eff=$(lock_val_eff "$k")
         if [[ -n "$eff" ]] && ver_lt "$eff" "$have"; then
             die "refusing to start: $c exists at $have but the lock says $k=$eff (interrupted update?). Set $k=$have in $(eff_lock), or 'aetulla rollback'."
+        fi
+        if [[ "${1:-}" == exact && -f "$AET_LOCK_RESOLVED" && -n "$eff" ]] && ver_lt "$have" "$eff"; then
+            die "refusing to start: $c is at $have but $AET_LOCK_RESOLVED says $k=$eff. Run these one at a time: 1) bin/aetulla backup all  2) docker start $(cns "${CORE_SERVICES[@]}" | tr '\n' ' ') 3) bin/aetulla update  4) ./setup.sh"
         fi
     done
 }
@@ -1126,9 +1163,10 @@ cmd_disable() {
 # Start the core services with the effective lock (named services only, never a bare `compose up`).
 # `--recreate SERVICE...` (egress-check) force-recreates exactly those, behind the same lock and guards.
 cmd_up() {
-    local recreate=0
+    local recreate=0 setup=0
     case "${1:-}" in
         "") ;;
+        --setup) setup=1; [[ $# -eq 1 ]] || die "usage: aetulla up [--recreate SERVICE...]" ;;   # internal: setup.sh
         --recreate) recreate=1; shift; [[ $# -gt 0 ]] || die "usage: aetulla up --recreate SERVICE..." ;;
         *) die "usage: aetulla up [--recreate SERVICE...]" ;;
     esac
@@ -1136,7 +1174,7 @@ cmd_up() {
     python3 -I "$AET_ROOT/lib/keys.py" --check "$AET_ROOT/.env" || exit 1
     use_effective_lock
     hw_check
-    ctr_check
+    if (( setup )); then ctr_check exact; else ctr_check; fi
     n8n_reconcile
     if (( recreate )); then
         local s svcs=()
@@ -1146,6 +1184,9 @@ cmd_up() {
         (( ${#svcs[@]} )) || return 0                  # an empty list would recreate EVERY service
         [[ " ${svcs[*]} " != *" playwright "* && " ${svcs[*]} " != *" web-extractor "* ]] || browser_refresh
         dc up -d --force-recreate --no-deps "${svcs[@]}"
+    elif (( setup )); then      # setup.sh waits for Open WebUI and seeds the filter itself: webui.db may not exist yet
+        browser_reconcile
+        dc up -d --build "${CORE_SERVICES[@]}"
     else
         capture_filter_state      # a running WebUI: before it can be recreated
         browser_reconcile
@@ -1204,6 +1245,8 @@ cmd_lock() {
     esac
 }
 
+# Exit code (scripts and apps read it): 0 healthy, 1 down or unhealthy, 2 degraded = only an optional service is unhealthy.
+# The 2 is made here and not in health_all: rollback reads a 2 as "refused".
 cmd_status() {
     preflight_light
     use_effective_lock
@@ -1218,16 +1261,17 @@ cmd_status() {
     done
     (( N8N_ON )) || printf '  %-18s %s\n' n8n "disabled (optional)"
     (( BROWSER_ON )) || printf '  %-18s %s\n' web-extractor "disabled (optional)"
-    for c in "${OPTIONAL_SERVICES[@]}"; do   # optional: shown only when installed, never part of the health verdict
+    for c in "${OPTIONAL_SERVICES[@]}"; do   # optional: shown only when installed; running but unhealthy means exit 2
         docker inspect "$(cn "$c")" >/dev/null 2>&1 || continue
         printf '  %-18s %-8s %s\n' "$c" "$(is_running "$c" && echo running || echo stopped)" "$(tag_of "$(ctr_image "$c")") (optional)"
     done
     for c in "${CORE_SERVICES[@]}"; do
-        is_running "$c" || { warn "stack is not fully running — health checks skipped"; ollama_advice; echo "  last backup: $(latest_backup)"; return 0; }
+        is_running "$c" || { warn "stack is not fully running — health checks skipped"; ollama_advice; echo "  last backup: $(latest_backup)"; return 1; }
     done
     health_all
     local rc=$?
     health_e2e || rc=1
+    if (( rc == 0 && ${#DEGRADED[@]} > 0 )); then rc=2; fi
     ollama_advice
     echo "  last backup: $(latest_backup)"
     return $rc
@@ -1243,13 +1287,8 @@ cmd_rollback() {
     local rc=0
     do_rollback "$bk" || rc=$?
     [[ $rc -ne 2 ]] || exit 1        # refused: the message is above, nothing was touched
-    if [[ $rc -eq 0 ]]; then
-        if [[ -f "$bk/versions.prev.lock" ]]; then
-            if [[ "$(basename "$(cat "$bk/versions.prev.lock.src" 2>/dev/null)")" == resolved.lock ]]; then cp "$bk/versions.prev.lock" "$AET_LOCK_RESOLVED"; else rm -f "$AET_LOCK_RESOLVED"; fi
-        fi
-        hw_bump "$(eff_lock)" reset      # the DBs were restored too: the high-water mark follows the restored lock
-        ok "rolled back to $(basename "$bk")"
-    else die "rollback did not finish cleanly"; fi
+    [[ $rc -eq 0 ]] || die "rollback did not finish cleanly"
+    ok "rolled back to $(basename "$bk")"
 }
 
 cmd_update() {
@@ -1299,6 +1338,14 @@ update_sync_filter() {
     local_auth_filter
 }
 
+# without these containers the backup holds no images, and a failed update could not be rolled back
+require_rollback_containers() {
+    local s
+    for s in open-webui mem0 mem0_store; do
+        [[ -n "$(ctr_image "$s")" ]] || die "$s has no container, so this update could not be rolled back. Run bin/aetulla up first, then update again. Nothing was changed."
+    done
+}
+
 # Legacy apply path = channel locked: install exactly what docker-compose.yml / versions.lock pin.
 update_apply_pins() {
     echo "Aetulla update (channel: locked)"
@@ -1324,6 +1371,7 @@ update_apply_pins() {
         ollama_advice
         return 0
     fi
+    require_rollback_containers || return 1
     check_playwright_pin || return 1
     backup_create || die "backup failed — nothing was changed"
     local bk=$BK

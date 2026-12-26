@@ -1,0 +1,5 @@
+# Allowlist: a new COPY in the Dockerfile needs a line here.
+*
+!requirements.txt
+!app.py
+!voices.json

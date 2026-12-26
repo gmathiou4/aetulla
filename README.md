@@ -152,7 +152,7 @@ If the check fails, the message says where:
 **Re-running `setup.sh`** keeps your Open WebUI account and password, your
 `N8N_ENCRYPTION_KEY`, memory username,
 profiles (`COMPOSE_PROFILES`) and instance settings (project name, ports, chat
-model). If it finds n8n data from an earlier install, n8n stays enabled. It asks
+model, embedding model and its size). If it finds n8n data from an earlier install, n8n stays enabled. It asks
 for the timezone again, detects the Ollama URL again, and rewrites the rest of `.env` from the
 template, so **other edits you made there are lost**. The old file is kept as
 `.env.bak.<timestamp>`. If `.env` itself is missing, a new key is generated and
@@ -160,9 +160,11 @@ n8n cannot use its existing data: restore `.env` first. A Mem0 filter you edited
 in Open WebUI, its other settings and its on/off switch stay as they are. If
 mem0 does not start in time, setup still creates your account, skips the memory
 check and ends with an error: run it again. To just start an installed stack,
-use `bin/aetulla up` and skip `setup.sh`. After `bin/aetulla update`, don't
-re-run setup.sh: it starts the versions pinned in this repo, which can be older
-than your updated data. Use `bin/aetulla up`.
+use `bin/aetulla up` and skip `setup.sh`.
+After `bin/aetulla update`, a re-run starts the versions the update installed
+(`~/.aetulla/resolved.lock`), not older ones. If that file and the containers of
+this folder do not match, setup stops before it starts a container and says what
+to do.
 
 ## Sign-in and credentials
 
@@ -257,7 +259,7 @@ not install. Edit that file before you set `LITELLM_MASTER_KEY`.
 
 ## Connecting your own tools
 
-Scripts, Hermes and n8n need an API key to call Qdrant. Get it with
+Scripts, other tools and n8n need an API key to call Qdrant. Get it with
 `bin/aetulla credentials`; your tools never need to read `.env`.
 
 ```bash
@@ -288,7 +290,7 @@ subshell so it does not stay in your terminal. Replace `./my-tool.sh`:
 )
 ```
 
-- **Hermes and other tools:** put the printed value in the tool's own secret
+- **Scripts and other tools:** put the printed value in the tool's own secret
   setting. Do not write it into source files, and fetch it again if it changes.
 - **n8n (inside this stack):** use the URL `http://mem0_store:6333` (always `6333`
   here). Store the key in an n8n credential, not in the workflow: the Qdrant
@@ -320,20 +322,32 @@ These steps confirm it.
 
 2. **Check the Qdrant collection.** It is named after the memory username,
    `openmemory_<username>`. Read the name from `.env` (run this in the
-   `aetulla` folder):
+   `aetulla` folder; change `6333` in both commands if you set
+   `QDRANT_HTTP_PORT`):
    ```bash
    COL=$(grep -m1 '^QDRANT_COLLECTION=' .env | cut -d= -f2)
    COL=${COL:-openmemory_default}
    KEY=$(bin/aetulla credentials qdrant-ro) \
      && curl -s -K <(printf 'header = "api-key: %s"\n' "$KEY") "http://127.0.0.1:6333/collections/$COL" | python3 -m json.tool | grep -A2 '"vectors"'
    ```
-   Expect `"size": 768` (or whatever `EMBED_DIMS` you set). If it shows the
-   wrong size, your embedder model changed after the collection already
-   existed — mem0 does not re-dimension an existing collection. Deleting it
-   **erases the stored memory vectors**, so back up first. Mem0 creates the
-   collection only when its client starts, so restart it after the delete; the
-   next write then creates the collection again. To get the old vectors back
-   from that backup, see [Restoring a manual backup](#restoring-a-manual-backup):
+   Expect `"size": 768` (or whatever `EMBED_DIMS` you set). If you see no
+   number, or `setup.sh` says that Qdrant did not answer, refused the key or has
+   no collection yet, the size is **not** wrong: delete nothing. Follow
+   the message instead.
+
+   If it shows a **different number**, look at `EMBED_MODEL` and `EMBED_DIMS` in
+   `.env` first. If you had set other values (an older copy is in
+   `.env.bak.<timestamp>`), put them back, run `bin/aetulla up` and delete
+   nothing. Otherwise your embedder model changed after the collection already
+   existed: mem0 does not re-dimension an existing collection, so it must be
+   deleted and created again. Mem0 creates it only when its client starts, so
+   the last command restarts mem0. To get the old vectors back from the backup,
+   see [Restoring a manual backup](#restoring-a-manual-backup).
+
+   > **Warning: the next command deletes ALL your stored memories.** Run it only
+   > if the command above showed a different number. It makes a backup first and
+   > stops if that fails.
+
    ```bash
    bin/aetulla backup all \
      && KEY=$(bin/aetulla credentials qdrant) \
@@ -430,6 +444,7 @@ already in memory, or the API key file
 
 | Command | What it does |
 |---|---|
+| `bin/aetulla status` | shows versions, health, the last backup and an Ollama advisory. Exit code of `status`: 0 healthy, 1 down or unhealthy, 2 degraded (only an optional service that is running is unhealthy) |
 | `bin/aetulla up` | starts the core services by name, on the installed versions |
 | `bin/aetulla enable n8n` / `disable n8n` | turns the [optional n8n](#n8n-optional) on or off; its data is kept |
 | `bin/aetulla backup all` | backs up and verifies everything (or one of `webui`, `mem0`, `qdrant`, `n8n`). `rollback` cannot use these folders: [restore them by hand](#restoring-a-manual-backup) |
@@ -633,6 +648,12 @@ the file headers for details).
    no authentication, so CORS is removed and a request with a non-local `Host`
    or `Origin` is refused (see [Local API security](#local-api-security)).
 
+`memory.py.patched` also appends a rule to Mem0's default fact-extraction
+prompt; the built-in rule only keeps negations and names no language.
+`MEM0_EXTRACTION_RULES` in `.env` replaces it, and `setup.sh` keeps your value
+when you run it again. To have Greeklish 'den/dn' read as "not", use the example
+line from `.env.example`.
+
 `DATABASE_URL` uses a **4-slash** `sqlite:////data/openmemory.db` path
 (`sqlite:///relative` vs `sqlite:////absolute` — three vs four slashes
 matters) backed by a **named volume on a directory** — WSL2/Docker Desktop
@@ -737,7 +758,9 @@ docker compose --env-file .env --env-file "$LOCK" build --no-cache mem0 \
 ```
 
 **Qdrant collection has the wrong vector size / writes silently fail to
-embed.** See "First-run checklist" step 2 above — back up, delete and restart `mem0`.
+embed.** Go to "First-run checklist" step 2 above. Delete the collection only if
+`setup.sh` prints `dims mismatch` or that step shows a different number. The
+delete removes all stored memories, so read its warning first.
 
 **`open-webui` can't reach `mem0`/`qdrant`/`ollama`.** The
 containers that call Ollama reach the host via `host.docker.internal` + `extra_hosts: host.docker.internal:host-gateway`
@@ -812,7 +835,9 @@ failed or not tested.
    COMPOSE_PROJECT_NAME=second OPEN_WEBUI_PORT=3001 N8N_PORT=5679 MEM0_PORT=8766 \
      QDRANT_HTTP_PORT=6433 QDRANT_GRPC_PORT=6434 ./setup.sh
    ```
-   Both installs use the versions pinned in the release. In the **same browser
+   Both installs use the versions pinned in the release, or those in
+   `~/.aetulla/resolved.lock` if an update on this machine wrote that file.
+   In the **same browser
    profile**, sign in to the second one. It must succeed on the first
    submission, with an email that differs from the first. Then sign out of the
    first install and sign in again.
@@ -822,6 +847,60 @@ failed or not tested.
 4. **Offline.** Disconnect the network. In both installs, sign out, sign in,
    chat with **Aetulla (Memory)**, and run `bin/aetulla owui bootstrap` in each
    folder. All must work.
+
+### Automatic test on a throwaway install
+
+`bin/install-check.py REF` installs one commit of this clone (a tag, branch or
+commit) next to your own stack, checks it and removes it again. It does not
+replace the steps above: it uses no browser and does not disconnect the network.
+
+```bash
+bin/install-check.py HEAD
+bin/install-check.py HEAD --project my-check --port-base 24000
+bin/install-check.py --remove-leftovers --project my-check
+```
+
+- `--project NAME` is the Compose project name of the throwaway install
+  (default `aetulla-check`). It works in the folder `~/.NAME`.
+- `--port-base N` is the first of eight ports in a row (default `23000`).
+- `--remove-leftovers` removes what an earlier run of that project could not
+  remove. It needs no `REF`, and does nothing while that run is still active.
+
+**Before it starts** it refuses, and says why, if its ports, folder, container,
+volume, network or image names are in use, if `git`, `docker` or `ollama` is
+missing, or if Docker does not answer.
+
+**Ollama and models.** It uses the same Ollama as your own stack, so chats may
+be slow while it runs, and it refuses to start during a voice or code job. The
+chat and embedding models of `REF` must already be pulled: the model download is
+not tested.
+
+**What it checks**, each with a pass or fail line and a reason:
+
+- `setup`: `setup.sh` exits 0 and reports `Setup complete`.
+- `status`: `bin/aetulla status` passes in the throwaway install. The line says
+  if chat was not verified.
+- `sign-in`: the account that setup shows signs in as admin.
+- `memory`: a new memory is stored and found again by a question.
+- `second setup`: running `setup.sh` again keeps a Mem0 filter that was changed
+  and switched off.
+- `credentials`: the read-only Qdrant key can read and cannot write, and reading
+  without a key is refused.
+- `other containers unchanged`: the containers outside the throwaway project are
+  the same, with the same start times. Do not start or restart containers while
+  it runs.
+- `cleanup`: what the run made was removed.
+
+It removes its containers, volumes, networks, folder and the service images that
+were not there before, also after a failure or Ctrl+C. The Docker build cache
+stays. If something it made cannot be removed, it keeps the folder and prints
+the command to run. A downloaded image that cannot be removed stays and is named
+in the report.
+
+**Report.** The report is saved as `report.txt`, next to the setup logs
+`setup.log` and `setup-again.log` (second run), in a new
+`aetulla-install-check-…` folder in your temporary folder. The path is printed at
+the end. Exit code 0 means everything passed.
 
 ## Third-party components
 

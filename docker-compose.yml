@@ -69,21 +69,21 @@ services:
       - |
         while true; do
           if [ -e /locks/model.lock ] && [ -z "$$(find /locks/model.lock -mmin +3 2>/dev/null)" ]; then
-            echo "$$(date -Iseconds)] model lock held: ping skipped";
+            echo "$$(date -Iseconds) model lock held: ping skipped";
           else
             curl -sS -X POST ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}/api/generate \
               -H "Content-Type: application/json" \
               -d '{"model":"${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen3:8b}}","prompt":"ok","keep_alive":"24h","stream":false}' \
               > /dev/null \
-              && echo "$$(date -Iseconds)] warmed ${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen3:8b}}" \
-              || echo "$$(date -Iseconds)] WARN: keepalive failed";
+              && echo "$$(date -Iseconds) warmed ${KEEPALIVE_MODEL:-${LLM_MODEL:-qwen3:8b}}" \
+              || echo "$$(date -Iseconds) WARN: keepalive failed";
           fi;
           sleep 1200;
         done
 
   # ─────────────────────────────────────────────────────────────
   # LiteLLM gateway (Layer 2): role aliases fast / review / code / memory over the HOST Ollama.
-  # Used by Mem0 (alias `memory`, thinking off) and ask-local. Hermes stays direct to Ollama (no gateway SPOF).
+  # Used by Mem0 (alias `memory`, thinking off) and ask-local. Other tools can keep calling Ollama directly.
   # CORE as soon as LITELLM_MASTER_KEY is set in .env (that is the opt-in; without it the service is optional and `aetulla up` leaves it alone).
   # Start by name only:  docker compose up -d --no-deps litellm
   # ─────────────────────────────────────────────────────────────

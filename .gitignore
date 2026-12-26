@@ -1,6 +1,7 @@
 # ── Allowlist: ignore everything at the top level, then allow only what the kit needs ──
 /*
 !/.gitignore
+!/.dockerignore
 !/README.md
 !/LICENSE
 !/NOTICE

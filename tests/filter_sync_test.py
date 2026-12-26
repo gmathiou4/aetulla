@@ -311,11 +311,23 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.run_main("--upgrade", "--check"), (0, "", ""))
         self.assertEqual(self.run_main(), (0, "", ""))
         self.db.unlink()
-        for flags in (("--check",), ()):
-            code, _, err = self.run_main(*flags)
-            self.assertEqual(code, 1, flags)
-            self.assertIn("ERROR", err)
-            self.assertFalse(self.db.exists())
+        for flags in (("--upgrade", "--check"), ("--check",), ()):
+            code, out, err = self.run_main(*flags)
+            self.assertEqual((code, out), (0, ""), flags)
+            self.assertIn("nothing to sync", err)
+        code, _, err = self.run_main("--upgrade", "--expected", "0" * 64)
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR", err)
+        self.assertFalse(self.db.exists())
+
+    def test_empty_database_file_is_left_empty(self):
+        self.db.write_bytes(b"")     # Open WebUI has only just created the file
+        for flags in (("--upgrade", "--check"), ("--check",), ()):
+            code, out, err = self.run_main(*flags)
+            self.assertEqual((code, out), (0, ""), flags)
+            self.assertIn("nothing to sync", err)
+        self.assertEqual(self.run_main("--upgrade", "--expected", "0" * 64)[0], 1)
+        self.assertEqual(self.db.stat().st_size, 0)
 
     def test_invalid_source_and_database_are_errors(self):
         before = self.rows()

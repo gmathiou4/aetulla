@@ -1,12 +1,12 @@
 # LiteLLM gateway config. Four role aliases over the host Ollama's OpenAI-compatible endpoint.
-# Consumers: Mem0 (alias `memory`) and ask-local (all aliases). Hermes stays direct to Ollama on purpose (no gateway SPOF).
+# Consumers: Mem0 (alias `memory`) and ask-local (all aliases). Other tools stay direct to Ollama on purpose (no gateway SPOF).
 # NOTE: `max_tokens` per alias is only a DEFAULT in LiteLLM (a larger client value wins); the cap is enforced by litellm/custom_callbacks.py (CAPS must match).
 # Each alias = one deployment with its own reasoning_effort, timeout and token cap (docs: one model_list entry per effort level).
 # drop_params stays FALSE everywhere: with true, LiteLLM silently drops an effort level it does not recognise, which would leave
 # thinking ON for `memory` (Role F: 9/15 valid JSON at ~35 s per call instead of 15/15 at ~1.2 s). Fail loudly instead.
 # No fallbacks between aliases and no retries: a retry or a fallback could load a different model and evict the one in use.
 model_list:
-  - model_name: fast            # Hermes / quick answers: qwen3.5:35b-a3b, thinking off
+  - model_name: fast            # other tools / quick answers: qwen3.5:35b-a3b, thinking off
     litellm_params:
       model: openai/qwen35-a3b-64k
       api_base: http://host.docker.internal:11434/v1

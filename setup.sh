@@ -88,12 +88,15 @@ valid_tz() {
 # character class, so it behaves the same in bash 3.2 and on BSD tools.
 valid_port() { local LC_ALL=C; [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 )); }
 valid_model() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; }             # ollama name: qwen3:8b, hf.co/org/m:Q4
+valid_dims() { local LC_ALL=C; [[ $1 =~ ^[1-9][0-9]{0,4}$ ]]; }
 valid_project() { local LC_ALL=C; [[ $1 =~ ^[a-z0-9][a-z0-9_-]*$ ]]; }                   # compose project name rules
 valid_prefix() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; }             # container-name characters
 valid_email() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]; }
 valid_path() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9_./+@][A-Za-z0-9._/+@-]*$ ]]; }       # no space, quote, $, ;, `, ...
 valid_token() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9._~-]{1,255}$ ]]; }                  # API keys (setup generates 64 hex; 255 = the regex repeat limit of bash 3.2 and macOS)
 valid_profiles() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9*][A-Za-z0-9_.*-]*(,[A-Za-z0-9*][A-Za-z0-9_.*-]*)*$ ]]; }
+# Free text, written to .env in double quotes: refuse what is special inside them.
+valid_rules() { case $1 in *[\"\$\`\\]*|*$'\n'*|*$'\r'*) return 1 ;; esac; }
 setting_ok() { # setting_ok KEY VALUE
     case $1 in
         COMPOSE_PROJECT_NAME) valid_project "$2" ;;
@@ -101,16 +104,18 @@ setting_ok() { # setting_ok KEY VALUE
         QDRANT_COLLECTION) safe_stored_name "$2" ;;
         OPEN_WEBUI_PORT|N8N_PORT|MEM0_PORT|QDRANT_HTTP_PORT|QDRANT_GRPC_PORT|LITELLM_PORT) valid_port "$2" ;;
         QDRANT_API_KEY|QDRANT_READ_ONLY_API_KEY) valid_token "$2" ;;
-        LLM_MODEL|KEEPALIVE_MODEL) valid_model "$2" ;;
+        LLM_MODEL|KEEPALIVE_MODEL|EMBED_MODEL) valid_model "$2" ;;
+        EMBED_DIMS) valid_dims "$2" ;;
         AETULLA_LOCK_DIR|AETULLA_BACKUP_DIR) valid_path "$2" ;;
         AETULLA_ADMIN_EMAIL) valid_email "$2" ;;
         COMPOSE_PROFILES) valid_profiles "$2" ;;
+        MEM0_EXTRACTION_RULES) valid_rules "$2" ;;
         *) return 1 ;;
     esac
 }
 SETTING_KEYS="COMPOSE_PROJECT_NAME AETULLA_CTR_PREFIX QDRANT_COLLECTION OPEN_WEBUI_PORT N8N_PORT MEM0_PORT QDRANT_HTTP_PORT
     QDRANT_GRPC_PORT QDRANT_API_KEY QDRANT_READ_ONLY_API_KEY LITELLM_PORT LLM_MODEL KEEPALIVE_MODEL AETULLA_LOCK_DIR
-    AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL"
+    AETULLA_BACKUP_DIR AETULLA_ADMIN_EMAIL EMBED_MODEL EMBED_DIMS MEM0_EXTRACTION_RULES"
 # Which keys the caller set, recorded before setup assigns any of them itself: the error message names the real source.
 FROM_ENV=" "
 for k in $SETTING_KEYS COMPOSE_PROFILES; do
@@ -124,7 +129,7 @@ check_settings() {
     for k in $SETTING_KEYS COMPOSE_PROFILES; do
         if [[ $FROM_ENV == *" $k "* ]]; then v=${!k}; src="the environment"
         else
-            v=$(unquote "$(prev "$k")"); src=".env"
+            v=$(env_get .env "$k"); src=".env"
             if [[ -n "${!k:-}" && ${!k} != "$v" ]]; then v=${!k}; src="setup's derived value"; fi
         fi
         [[ -n $v ]] || continue
@@ -147,8 +152,8 @@ echo ""
 
 # Identity of this instance. A re-run keeps what the existing .env had (changing it would hide the stored memories);
 # a first install takes "admin" (or the name in AETULLA_ADMIN_EMAIL) as memory namespace, and gets its own project name.
-prev() { [[ -f .env ]] && grep -m1 -E "^$1=" .env | cut -d= -f2- || true; }
-unquote() { local v=$1; v=${v#[\"\']}; v=${v%[\"\']}; printf '%s' "$v"; }
+# shellcheck disable=SC1091
+source lib/profiles.sh
 # the folder name, normalised the way compose does it (lowercase, only a-z 0-9 _ -, no leading - or _): "Aetulla.Test" -> aetullatest
 legacy_project=$(basename "$PWD" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')
 [[ -n $legacy_project ]] || legacy_project=aetulla
@@ -166,8 +171,8 @@ if [[ -n "${QDRANT_COLLECTION:-}" ]] && ! safe_stored_name "$QDRANT_COLLECTION";
     fail "QDRANT_COLLECTION in the environment may hold only letters, digits, '.', '_' and '-'. Nothing was changed."
     exit 1
 fi
-stored_id=$(unquote "$(prev MEM0_USER_ID)")
-stored_collection=$(unquote "$(prev QDRANT_COLLECTION)")
+stored_id=$(env_get .env MEM0_USER_ID)
+stored_collection=$(env_get .env QDRANT_COLLECTION)
 BAD_ID=0; BAD_COLLECTION=0
 if [[ -n "$stored_id" ]] && ! safe_stored_name "$stored_id"; then BAD_ID=1; fi
 if [[ -n "$stored_collection" ]] && ! safe_stored_name "$stored_collection"; then BAD_COLLECTION=1; fi
@@ -232,16 +237,15 @@ if [[ $FIRST_INSTALL == 1 ]]; then
     AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-${COMPOSE_PROJECT_NAME}-}"
     QDRANT_COLLECTION="${QDRANT_COLLECTION:-openmemory_${MEM0_USER_ID}}"
 else
-    COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(unquote "$(prev COMPOSE_PROJECT_NAME)")}"   # a hand-quoted "x" is x
-    AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(unquote "$(prev AETULLA_CTR_PREFIX)")}"
+    COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-$(env_get .env COMPOSE_PROJECT_NAME)}"   # a hand-quoted "x" is x
+    AETULLA_CTR_PREFIX="${AETULLA_CTR_PREFIX-$(env_get .env AETULLA_CTR_PREFIX)}"
     # derived from the name: recomputed when either stored value was unusable
     if [[ $BAD_ID == 1 || $BAD_COLLECTION == 1 ]]; then stored_collection="openmemory_${MEM0_USER_ID}"; fi
     QDRANT_COLLECTION="${QDRANT_COLLECTION:-$stored_collection}"
 fi
 # n8n is optional (lib/profiles.sh). Decided BEFORE .env is rewritten; other profiles (voice) are carried over.
-source lib/profiles.sh
 project="${COMPOSE_PROJECT_NAME:-$legacy_project}"
-profiles=$(profile_join "$(env_value .env COMPOSE_PROFILES)" "${COMPOSE_PROFILES:-}")
+profiles=$(profile_join "$(env_get .env COMPOSE_PROFILES)" "${COMPOSE_PROFILES:-}")
 N8N_ON=0
 if n8n_in_profiles .env; then
     N8N_ON=1
@@ -261,8 +265,10 @@ if [[ -n "$profiles" ]] && ! valid_profiles "$profiles"; then
 fi
 check_settings late
 for k in $SETTING_KEYS; do
-    v="${!k:-$(unquote "$(prev "$k")")}"
-    if [[ -n "$v" ]]; then export "AET_SET_$k=$v"; fi
+    v="${!k:-$(env_get .env "$k")}"
+    [[ -n "$v" ]] || continue
+    [[ $k != MEM0_EXTRACTION_RULES ]] || v="\"$v\""     # a sentence: .env is sourced
+    export "AET_SET_$k=$v"
 done
 
 echo ""
@@ -274,7 +280,7 @@ echo ""
 echo "=== [2/6] Writing .env ==="
 # n8n encrypts saved credentials with this key and keeps it in its volume, so a re-run must reuse it.
 # Read it BEFORE .env.example replaces .env.
-N8N_KEY=$(prev N8N_ENCRYPTION_KEY)
+N8N_KEY=$(env_raw .env N8N_ENCRYPTION_KEY)
 # .env and its copies hold that key and other secrets: owner-only, set BEFORE anything is written to them.
 if [[ -f .env ]]; then
     chmod 600 .env
@@ -355,17 +361,8 @@ bash installer/pull_models.sh
 
 echo ""
 echo "=== [4/6] Bringing stack up ==="
-# Named services only (never a bare `up`); the LiteLLM gateway is started only if a key was configured.
-services=(mem0_store ollama-keepalive mem0 open-webui)
-if in_profiles .env playwright; then services+=(playwright web-extractor)
-else   # containers left by an earlier release; with none to remove this succeeds
-    docker compose --profile playwright rm -sf playwright web-extractor >/dev/null 2>&1 \
-        || warn "could not remove the playwright / web-extractor containers: run bin/aetulla up to retry"
-fi
-if [[ $N8N_ON == 1 ]]; then services+=(n8n); fi
-if [[ -n "${LITELLM_MASTER_KEY:-}" ]]; then services+=(litellm); fi
-mkdir -p "${AETULLA_LOCK_DIR:-$HOME/.aetulla/locks}"     # else Docker creates the bind mount owned by root
-docker compose up -d --build "${services[@]}"
+# The same start path as `bin/aetulla up`: the installed versions, and a stop instead of a downgrade.
+bin/aetulla up --setup || { fail "The stack did not start. Setup is NOT finished: see the message above."; exit 1; }
 CTR="${AETULLA_CTR_PREFIX:-}"
 echo "Waiting for open-webui health check (up to $((OWUI_WAIT_SECONDS / 60)) minutes)..."
 rc=0
@@ -509,7 +506,7 @@ fi
 # VM and is not reachable at the `docker inspect`-reported path from the
 # host; docker cp + docker exec works identically on every backend.
 docker cp installer/seed_openwebui.py "${CTR}open-webui":/tmp/seed_openwebui.py
-docker cp installer/fixtures "${CTR}open-webui":/tmp/fixtures
+docker cp installer/fixtures/. "${CTR}open-webui":/tmp/fixtures   # "/.": a second run replaces the files instead of nesting a folder
 # Pass the resolved config through as the seeded Filter's Valve overrides
 # (see seed_openwebui.py) — without this, the wizard's namespace question
 # and any .env customization of QDRANT_COLLECTION/EMBED_MODEL would have no
@@ -542,13 +539,44 @@ else
 fi
 
 echo ""
-echo "=== [6/6] Verifying 768-dim collection + end-to-end recall ==="
+echo "=== [6/6] Verifying ${EMBED_DIMS:-768}-dim collection + end-to-end recall ==="
 COLLECTION="${QDRANT_COLLECTION:-openmemory_default}"
-DIMS=$(curl -f -s --max-time 10 -K <(printf 'header = "api-key: %s"\n' "${QDRANT_READ_ONLY_API_KEY:-}") "http://localhost:${QDRANT_HTTP_PORT:-6333}/collections/${COLLECTION}" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['config']['params']['vectors']['size'])" 2>/dev/null || echo "ERR")
+QD_NL=$'\n'
+# Retry for a short time: Qdrant may still be starting. A good answer or a 4xx is final.
+for attempt in 1 2 3; do
+    (( attempt == 1 )) || sleep 2
+    QD_RC=0
+    QD_REPLY=$(curl -f -s --max-time 10 -w '\n%{http_code}' -K <(printf 'header = "api-key: %s"\n' "${QDRANT_READ_ONLY_API_KEY:-}") "http://localhost:${QDRANT_HTTP_PORT:-6333}/collections/${COLLECTION}") || QD_RC=$?
+    QD_HTTP=${QD_REPLY##*$QD_NL}      # the last line is the HTTP status
+    if [[ $QD_RC -eq 0 || ( $QD_RC -eq 22 && $QD_HTTP == 4?? ) ]]; then break; fi
+done
+QD_BODY=${QD_REPLY%$QD_NL[0-9][0-9][0-9]}
+DIMS=$(printf '%s' "$QD_BODY" | python3 -I -c "import json,sys; print(json.load(sys.stdin)['result']['config']['params']['vectors']['size'])" 2>/dev/null || echo "ERR")
 if [[ "$DIMS" == "${EMBED_DIMS:-768}" ]]; then
     ok "Qdrant collection '${COLLECTION}' at ${DIMS} dims"
+elif [[ $QD_RC -eq 22 && ( $QD_HTTP == 401 || $QD_HTTP == 403 ) ]]; then
+    fail "Qdrant refused the API key (HTTP ${QD_HTTP}). The memory collection was not checked."
+    echo "  QDRANT_READ_ONLY_API_KEY in .env must be the key Qdrant was started with. Run: bin/aetulla up"
+    STATUS_OK=0
+elif [[ $QD_RC -eq 22 && $QD_HTTP == 404 ]]; then
+    fail "Qdrant collection '${COLLECTION}' does not exist yet."
+    echo "  mem0 creates it when it starts. Run: docker compose restart mem0, then ./setup.sh again."
+    STATUS_OK=0
+elif [[ $QD_RC -eq 22 ]]; then
+    fail "Qdrant gave an unusable answer (HTTP ${QD_HTTP}). The memory collection was not checked."
+    echo "  Do not delete anything. See: docker compose logs mem0_store"
+    STATUS_OK=0
+elif [[ $QD_RC -ne 0 && $QD_RC -ne 22 ]]; then
+    fail "Qdrant did not answer on port ${QDRANT_HTTP_PORT:-6333} (curl exit ${QD_RC}). The memory collection was not checked."
+    echo "  Do not delete anything. See: docker compose logs mem0_store. Then run ./setup.sh again."
+    STATUS_OK=0
+elif [[ ! "$DIMS" =~ ^[0-9]+$ ]]; then
+    fail "Qdrant collection '${COLLECTION}' could not be read. The memory collection was not checked."
+    echo "  Do not delete anything. See: docker compose logs mem0_store"
+    STATUS_OK=0
 else
     fail "Qdrant collection dims mismatch (got '${DIMS}', expected ${EMBED_DIMS:-768})"
+    echo "  Read step 2 of the First-run checklist in README.md before you change anything."
     STATUS_OK=0
 fi
 

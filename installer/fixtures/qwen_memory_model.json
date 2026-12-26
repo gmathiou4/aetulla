@@ -11,7 +11,7 @@
     "description": null,
     "capabilities": {
       "file_context": true,
-      "vision": true,
+      "vision": false,
       "file_upload": true,
       "web_search": true,
       "image_generation": true,

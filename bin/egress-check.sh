@@ -35,23 +35,19 @@ done
 
 say() { printf '== %s\n' "$*"; }
 die() { printf '✗ %s\n' "$*" >&2; exit 2; }
-env_get() { # env_get KEY DEFAULT : value from .env (never printed except what the caller prints)
-    local v=""; [[ -f $ROOT/.env ]] && v=$(sed -n "s/^$1=//p" "$ROOT/.env" | tail -n1 | tr -d '"'"'" )
-    printf '%s' "${v:-$2}"
-}
-KEY_FILE=$(python3 -I "$ROOT/lib/owui.py" key-file) || die "cannot determine the Open WebUI API key file"
-MODEL=$(env_get AETULLA_CHAT_MODEL qwen-25-memory)
-WEBUI_PORT=$(env_get OPEN_WEBUI_PORT 3000)
-N8N_PORT=$(env_get N8N_PORT 5678)
 # shellcheck disable=SC1091
 source "$ROOT/lib/profiles.sh"
-PROJECT=${COMPOSE_PROJECT_NAME:-$(env_get COMPOSE_PROJECT_NAME "$(basename "$ROOT" | tr '[:upper:]' '[:lower:]')")}
+KEY_FILE=$(python3 -I "$ROOT/lib/owui.py" key-file) || die "cannot determine the Open WebUI API key file"
+MODEL=$(env_get "$ROOT/.env" AETULLA_CHAT_MODEL qwen-25-memory)
+WEBUI_PORT=$(env_get "$ROOT/.env" OPEN_WEBUI_PORT 3000)
+N8N_PORT=$(env_get "$ROOT/.env" N8N_PORT 5678)
+PROJECT=${COMPOSE_PROJECT_NAME:-$(env_get "$ROOT/.env" COMPOSE_PROJECT_NAME "$(basename "$ROOT" | tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cd 'a-z0-9_-' | sed 's/^[-_]*//')")}
 N8N_ON=0; if n8n_enabled "$ROOT/.env" "$PROJECT"; then N8N_ON=1; fi
 BROWSER_ON=0; if in_profiles "$ROOT/.env" playwright; then BROWSER_ON=1; fi; BROWSER_TEMP=0
-MEM0_PORT=$(env_get MEM0_PORT 8765)
-QDRANT_PORT=$(env_get QDRANT_HTTP_PORT 6333)
-COLLECTION=$(env_get QDRANT_COLLECTION openmemory_default)
-MEM0_USER=$(env_get MEM0_USER_ID default_user)
+MEM0_PORT=$(env_get "$ROOT/.env" MEM0_PORT 8765)
+QDRANT_PORT=$(env_get "$ROOT/.env" QDRANT_HTTP_PORT 6333)
+COLLECTION=$(env_get "$ROOT/.env" QDRANT_COLLECTION openmemory_default)
+MEM0_USER=$(env_get "$ROOT/.env" MEM0_USER_ID default_user)
 WORK=$(mktemp -d); TOKEN="egresscheck$(date +%s)"
 
 cleanup() {
@@ -115,7 +111,9 @@ http200 "http://127.0.0.1:$WEBUI_PORT/health" || die "Open WebUI did not come ba
 
 # ---- 2b. health gate: a stack that did not come up healthy proves nothing ---------------------------------------------------
 say "health gate (bin/aetulla status)"
-if ! bin/aetulla status >"$WORK/status.log" 2>&1 || grep -q 'not fully running' "$WORK/status.log"; then
+status_rc=0
+bin/aetulla status >"$WORK/status.log" 2>&1 || status_rc=$?
+if [[ $status_rc -ne 0 && $status_rc -ne 2 ]]; then     # 2 = only an optional service is unhealthy
     cat "$WORK/status.log" >&2
     die "the stack is not healthy after the recreate: INCONCLUSIVE (capture stopped, nothing classified)"
 fi
@@ -193,7 +191,7 @@ done
 
 # ---- 4. remove the test memory (OpenMemory API; the Qdrant point is removed by its DELETE route) -----------------------
 say "removing the test memory"
-QDRANT="http://127.0.0.1:$QDRANT_PORT" MEM0="http://127.0.0.1:$MEM0_PORT" COLL=$COLLECTION UID_=$MEM0_USER TOKEN=$TOKEN QKEY="$(env_get QDRANT_READ_ONLY_API_KEY "")" python3 -I - <<'PY' || echo "! could not remove the test memory (token $TOKEN): delete it by hand"
+QDRANT="http://127.0.0.1:$QDRANT_PORT" MEM0="http://127.0.0.1:$MEM0_PORT" COLL=$COLLECTION UID_=$MEM0_USER TOKEN=$TOKEN QKEY="$(env_get "$ROOT/.env" QDRANT_READ_ONLY_API_KEY "")" python3 -I - <<'PY' || echo "! could not remove the test memory (token $TOKEN): delete it by hand"
 import json, os, urllib.request
 def call(method, url, body=None):
     head = {"Content-Type": "application/json"}

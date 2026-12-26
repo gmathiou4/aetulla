@@ -5,7 +5,7 @@
 #                             backup -> (git) -> pinned images -> up -> health -> auto-rollback
 #                             --dry-run: show current -> target per component, change nothing
 #   aetulla rollback [DIR]    restore the newest (or given) backup and its previous images
-#   aetulla status            versions, health, last backup, Ollama advisory
+#   aetulla status            versions, health, last backup, Ollama advisory; exit 0 healthy, 1 down/unhealthy, 2 degraded
 #   aetulla up [--recreate SERVICE...]   start the core services (or recreate those) on resolved.lock's versions
 #   aetulla lock --promote    after a fully healthy run: versions.lock + compose defaults := what is installed
 #   aetulla backup <webui|mem0|qdrant|n8n|all>   backup AND verify; non-zero exit means do not change anything

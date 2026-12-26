@@ -13,6 +13,9 @@ import secrets
 import sys
 import tempfile
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # python3 -I leaves the script folder out
+import envfile  # noqa: E402
+
 KEYS = ("QDRANT_API_KEY", "QDRANT_READ_ONLY_API_KEY")
 TOKEN_RE = re.compile(r"[A-Za-z0-9._~-]{1,255}")
 USAGE = "Usage: bin/aetulla credentials [qdrant|qdrant-ro|mem0] [--export]"
@@ -21,40 +24,25 @@ USAGE = "Usage: bin/aetulla credentials [qdrant|qdrant-ro|mem0] [--export]"
 def fill(path):
     """-> names of the keys that were generated"""
     path = os.path.realpath(path)
-    with open(path) as f:
-        lines = f.read().splitlines()
+    lines = envfile.load(path)
+    last = {name: (index, value) for index, name, value in envfile.assignments(lines)}
     added = []
     for name in KEYS:
-        hits = [i for i, line in enumerate(lines) if line.startswith(name + "=")]
-        if hits and lines[hits[0]].split("=", 1)[1].strip().strip("\"'"):      # env_get reads the FIRST line
+        index, value = last.get(name, (None, ""))
+        if value:
             continue
         line = f"{name}={secrets.token_hex(32)}"
-        if hits:
-            lines[hits[0]] = line
-        else:
+        if index is None:
             lines.append(line)
+        else:
+            lines[index] = line
         added.append(name)
     if added:
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".env.tmp.")     # mkstemp: mode 600
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
             f.write("\n".join(lines) + "\n")
         os.replace(tmp, path)
     return added
-
-
-def read_env_file(path):
-    """Collect every credential assignment without evaluating shell syntax."""
-    values = {name: [] for name in KEYS}
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            name, sep, value = line.rstrip("\n").partition("=")
-            name = re.sub(r"^\s*(?:export\s+)?", "", name).rstrip()     # compose reads these forms too
-            if not sep or name not in values:
-                continue
-            if len(value) > 2 and value[0] in "'\"" and value[-1] == value[0]:     # '' stays as is: not a token
-                value = value[1:-1]
-            values[name].append(value)
-    return values
 
 
 def cmd_credentials(path, args):
@@ -70,11 +58,16 @@ def cmd_credentials(path, args):
         return 1
 
     try:
-        values = read_env_file(path)
+        lines = envfile.load(path)
     except (OSError, UnicodeError):
         print("Cannot read .env in the aetulla folder. Not installed yet? Run ./setup.sh. "
               "Otherwise restore .env or check its permissions.", file=sys.stderr)
         return 1
+
+    values = {name: [] for name in KEYS}      # every assignment: a repeated key is refused below
+    for _, key, value in envfile.assignments(lines):
+        if key in values:
+            values[key].append(value)
 
     admin, read_only = KEYS
     name = admin if selector == "qdrant" else read_only
@@ -82,7 +75,7 @@ def cmd_credentials(path, args):
     if not any(matches):
         print(f"{name} is not set in .env. To create it, run: bin/aetulla up", file=sys.stderr)
         return 1
-    admin_tokens = [v.split("#", 1)[0].strip().strip("'\"") for v in values[admin]]
+    admin_tokens = values[admin]
     if (len(matches) != 1 or not TOKEN_RE.fullmatch(matches[0])
             or (name == read_only and matches[0] in admin_tokens)):
         print(f"{name} in .env is repeated, is not a plain token, or is the same as the other key. "
@@ -99,25 +92,13 @@ SAME_KEYS = ("QDRANT_API_KEY and QDRANT_READ_ONLY_API_KEY have the same value, s
              "Then run bin/aetulla up (on a first install: ./setup.sh). Programs that write to Qdrant need the new key.")
 
 
-def _value(raw: str) -> str:
-    v = raw.strip()
-    if v[:1] in ('"', "'"):
-        return v[1:].split(v[0])[0]
-    return re.split(r"\s+#", raw)[0].strip()      # compose drops an inline comment
-
-
 def same_keys(path: str) -> bool:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
+        stored = envfile.read(path)
     except FileNotFoundError:
-        lines = []
-    pairs = []
-    for name in KEYS:
-        env = os.environ.get(name, "")
-        found = [env] if env else [_value(l.split("=", 1)[1]) for l in lines if l.startswith(name + "=")] or [""]
-        pairs.append((found[0], found[-1]))      # scripts read the first line, compose the last
-    return any(a and a == b for a, b in zip(*pairs))
+        stored = {}
+    admin, read_only = (os.environ.get(name) or stored.get(name, "") for name in KEYS)
+    return bool(admin) and admin == read_only
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ import warnings
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))      # python3 -I leaves the script folder out
+import envfile  # noqa: E402
 import filter_sync  # noqa: E402
 
 # config/openwebui/admin.json uses Open WebUI's config keys; the admin API uses these form fields.
@@ -73,14 +74,7 @@ class AccountError(OwuiError):
 
 
 def dotenv(path):
-    out = {}
-    if os.path.exists(path):
-        with open(path) as f:
-            for line in f:
-                m = re.match(r"([A-Za-z_]\w*)=(.*)$", line.rstrip("\n"))
-                if m:
-                    out.setdefault(m.group(1), m.group(2).strip().strip('"'))
-    return out
+    return envfile.read(path) if os.path.exists(path) else {}
 
 
 def expand(value, env):
@@ -133,14 +127,7 @@ def base_url(env):
 
 def project_name(root, environ):
     """The compose project of this checkout, found the way setup.sh finds it."""
-    name = environ.get("COMPOSE_PROJECT_NAME")
-    env_file = os.path.join(root, ".env")
-    if not name and os.path.exists(env_file):
-        with open(env_file, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if line.startswith("COMPOSE_PROJECT_NAME="):         # the first one, as prev() and unquote() read it
-                    name = re.sub(r"""^["']|["']$""", "", line.rstrip("\n").split("=", 1)[1])
-                    break
+    name = environ.get("COMPOSE_PROJECT_NAME") or dotenv(os.path.join(root, ".env")).get("COMPOSE_PROJECT_NAME")
     if not name:                                                     # setup.sh legacy_project
         folder = os.path.basename(os.path.abspath(root))
         name = re.sub(r"[^A-Za-z0-9_-]", "", folder).lower().lstrip("-_") or "aetulla"
